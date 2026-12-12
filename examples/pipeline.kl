@@ -1,0 +1,29 @@
+#!/usr/bin/env kline
+# Multi-shot continuation (`each`), bounded parallel `for`, and variadic `pipe`.
+
+let {
+  ITEMS = ["alpha", "beta", "gamma"]
+}
+
+run echo "== variadic pipe =="
+pipe {
+  fd.heredoc 0 """
+alpha
+beta
+gamma
+"""
+  cat
+} {
+  grep "a"
+} {
+  tr "a-z" "A-Z"
+}
+
+run echo "== bounded parallel for =="
+for item in @ITEMS jobs=2 {
+  echo "processed: $item"
+}
+
+run echo "== multi-shot open continuation (each) =="
+each item in @ITEMS
+echo "continuation item: $item"

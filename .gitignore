@@ -1,0 +1,10 @@
+dist-newstyle/
+.kbuild/
+.home/
+*.pkg.tar.*
+.ghc.environment.*
+*.hi
+*.o
+*.dyn_hi
+*.dyn_o
+.stack-work/

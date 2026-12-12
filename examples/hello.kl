@@ -1,0 +1,23 @@
+#!/usr/bin/env kline
+# Basic kline example demonstrating lexical bindings, raw vs interpolated strings,
+# typed open prefix splicing, and final implicit exec.
+
+let {
+  USER = env.get USER default="guest"
+  HOST = capture { hostname }
+  RAW  = '$USER is never interpolated inside single quotes'
+}
+
+splice $USER == "root" {
+  env.set KLINE_ROLE "admin"
+} else {
+  env.set KLINE_ROLE "user"
+}
+
+let {
+  ROLE = env.get KLINE_ROLE
+}
+
+run echo "hello $USER@$HOST (role=$ROLE)"
+run echo $RAW
+echo "args:" @args

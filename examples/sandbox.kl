@@ -1,0 +1,44 @@
+#!/usr/bin/env kline
+# Rootless hardened sandbox example:
+# Pre-binds a loopback TCP socket on fd 3, isolates into a rootless user+net+uts
+# namespace, drops all capabilities, enforces rlimits + Landlock + seccomp,
+# hands bootstrap metadata via an immutable sealed memfd on fd 4, and execs.
+
+let {
+  ROLE = env.get SANDBOX_ROLE default="worker"
+}
+
+# 1. Pre-bind capability fd BEFORE locking down network
+fd.listen_tcp 3 "127.0.0.1:0"
+
+# 2. Sealed immutable bootstrap config on fd 4 (zero fork, kernel F_SEAL_WRITE)
+fd.heredoc 4 """
+role=$ROLE
+sandbox=kline
+"""
+
+# 3. Rootless namespace isolation + capability drop
+ns.unshare user net uts
+ns.hostname "kline-sandbox"
+sec.cap_drop all
+
+# 4. Monotonic resource limits + Landlock + seccomp (typestate-verified!)
+sec.rlimit nofile=256 core=0 cpu=10s
+sec.no_new_privs
+sec.landlock {
+  ro /etc /proc
+  rx /usr /lib /lib64 /bin
+  rw /dev/null
+  net none
+  scope signals abstract_unix
+}
+sec.seccomp profile=hardened
+
+# 5. Scrub environment and close stray FDs (keep 0, 1, 2, 3, 4)
+env.clear keep=[PATH]
+fd.close 5..
+
+# 6. Execute target with zero orchestrator process left in memory
+timeout 5s {
+  python3 -c 'import socket, os; s=socket.fromfd(3, socket.AF_INET, socket.SOCK_STREAM); ip, port = s.getsockname(); cfg = os.read(4, 256).decode().strip().replace("\n", ", "); print(f"host={os.uname().nodename} uid={os.getuid()} listen={ip}:{port} cfg=[{cfg}]")'
+}

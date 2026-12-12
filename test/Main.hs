@@ -1,0 +1,1269 @@
+module Main (main) where
+
+import Control.Monad (when)
+import Data.Map.Strict qualified as Map
+import Data.Text (Text)
+import Data.Text qualified as T
+import System.Directory (createDirectoryIfMissing, removeDirectoryRecursive)
+import System.Exit (ExitCode (..), exitWith)
+import System.FilePath ((</>))
+import System.IO (hFlush, hPutStrLn, stderr, stdout)
+import System.Posix.Process (ProcessStatus (..), exitImmediately, forkProcess, getProcessID, getProcessStatus)
+
+import System.Posix.Types (Fd (..))
+import Kline
+import Kline.Backend.Plan (renderPlan)
+import Kline.Backend.Posix (runPosix)
+import Kline.Backend.Sim (MockOS (..), SimMount (..), defaultMockOS, runSim)
+import Kline.Frontend.Check (CheckedModule (..), checkModule, checkScript, selectEntry)
+import Kline.Frontend.Lower (lowerScript)
+import Kline.Frontend.Meta (MetaVal (..), renderMetaJson, renderMetaKV)
+import Kline.Frontend.Parser (parseScript)
+import Kline.Frontend.Span (formatDiag)
+import Kline.Hooks
+  ( LoadedHook (..)
+  , loadHookDir
+  , loadHookFile
+  , loadModuleFile
+  , runStageWithHooks
+  , selectHooks
+  )
+
+-- ---------------------------------------------------------------------------
+-- Tiny zero-dependency test runner
+
+data TestResult = Pass !String | Fail !String !String
+
+assertEq :: (Eq a, Show a) => String -> a -> a -> IO TestResult
+assertEq name expected actual
+  | expected == actual = pure (Pass name)
+  | otherwise =
+      pure (Fail name ("expected:\n  " <> show expected <> "\ngot:\n  " <> show actual))
+
+assertTrue :: String -> Bool -> String -> IO TestResult
+assertTrue name True _    = pure (Pass name)
+assertTrue name False msg = pure (Fail name msg)
+
+compileSim :: Text -> [Text] -> MockOS -> Either Text (Int, MockOS)
+compileSim src args os =
+  case parseScript "<test>" src >>= checkScript of
+    Left d  -> Left (formatDiag d)
+    Right c -> Right (runSim os { simArgs = args } (lowerScript c))
+
+expectCheckFail :: String -> Text -> Text -> IO TestResult
+expectCheckFail name src needle =
+  case parseScript "<test>" src >>= checkScript of
+    Right _ -> pure (Fail name "expected compile-time error, but script passed check")
+    Left d ->
+      let msg = formatDiag d
+      in if T.isInfixOf needle msg
+           then pure (Pass name)
+           else pure (Fail name ("expected error containing " <> show needle <> ", got:\n  " <> T.unpack msg))
+
+-- ---------------------------------------------------------------------------
+-- 1. Haskell eDSL Cont laws on Sim & Plan
+
+testBranchVsSplice :: IO [TestResult]
+testBranchVsSplice = do
+  -- `branch` isolates child state: cd & envSet inside branch do NOT affect parent.
+  let progBranch :: KlineTerm r => Kline 'Closed r Void
+      progBranch = do
+        _ <- branch
+          (CondEq (lit "prod") (lit "prod"))
+          (closed (cd (lit "/isolated") >> envSet "X" (lit "child") >> exit 0))
+          (closed (exit 0))
+        exec (lit "pwd") []
+      (c1, os1) = runSim defaultMockOS (closed progBranch)
+
+  -- `splice` applies open K->K prefix to parent continuation!
+  let progSplice :: KlineTerm r => Kline 'Closed r Void
+      progSplice = do
+        splice
+          (CondEq (lit "prod") (lit "prod"))
+          (cd (lit "/spliced") >> envSet "X" (lit "parent"))
+          (cd (lit "/other"))
+        x <- envGet "X"
+        exec (lit "echo") [arg x]
+      (c2, os2) = runSim defaultMockOS (closed progSplice)
+
+  sequence
+    [ assertEq "branch exit code" 0 c1
+    , assertEq "branch isolates child cwd" "/\n" (simStdout os1)
+    , assertEq "branch isolates child env" Nothing (Map.lookup "X" (simEnv os1))
+    , assertEq "splice exit code" 0 c2
+    , assertEq "splice mutates continuation cwd" "/spliced" (simCwd os2)
+    , assertEq "splice mutates continuation env" "parent\n" (simStdout os2)
+    ]
+
+testGuardAndDefer :: IO [TestResult]
+testGuardAndDefer = do
+  let progGuard :: KlineTerm r => Kline 'Closed r Void
+      progGuard = do
+        guard (closed (exec (lit "false") []))
+        exec (lit "echo") [arg (lit "should-not-run")]
+      (c1, os1) = runSim defaultMockOS (closed progGuard)
+
+  let progDefer :: KlineTerm r => Kline 'Closed r Void
+      progDefer = do
+        defer (closed (exec (lit "echo") [arg (lit "cleaned-up")]))
+        guard (closed (exec (lit "false") []))
+        exec (lit "echo") [arg (lit "never")]
+      (c2, os2) = runSim defaultMockOS (closed progDefer)
+
+  sequence
+    [ assertEq "guard aborts with child exit" 1 c1
+    , assertEq "guard drops continuation" "" (simStdout os1)
+    , assertEq "defer preserves failing exit code" 1 c2
+    , assertEq "defer runs cleanup even after abort" "cleaned-up\n" (simStdout os2)
+    ]
+
+testEachMultiShotAndPipe :: IO [TestResult]
+testEachMultiShotAndPipe = do
+  let progEach :: KlineTerm r => Kline 'Closed r Void
+      progEach = do
+        item <- each (litList [lit "a", lit "b", lit "c"])
+        cd item -- isolated per iteration!
+        exec (lit "pwd") []
+      (c1, os1) = runSim defaultMockOS (closed progEach)
+
+  let progPipe :: KlineTerm r => Kline 'Closed r Void
+      progPipe = pipeAll
+        [ closed (exec (lit "printf") [arg (lit "foo\nbar\nbaz\n")])
+        , closed (exec (lit "grep") [arg (lit "ba")])
+        ]
+      (c2, os2) = runSim defaultMockOS (closed progPipe)
+
+  let progTryExec :: KlineTerm r => Kline 'Closed r Void
+      progTryExec = do
+        tryExec (closed (exec (lit "nonexistent-binary") []))
+        exec (lit "echo") [arg (lit "fallback")]
+      (c3, os3) = runSim defaultMockOS (closed progTryExec)
+
+  let planTxt = renderPlan (closed progEach)
+
+  sequence
+    [ assertEq "each exit" 0 c1
+    , assertEq "each invokes continuation N times" "a\nb\nc\n" (simStdout os1)
+    , assertEq "each isolates per-iteration cwd" "/" (simCwd os1)
+    , assertEq "pipeAll exit" 0 c2
+    , assertEq "pipeAll wires stdout -> stdin" "bar\nbaz\n" (simStdout os2)
+    , assertEq "tryExec falls back on ENOENT" (0, "fallback\n") (c3, simStdout os3)
+    , assertTrue "plan renders each continuation" (T.isInfixOf "each $item0 in [a, b, c]" planTxt) (T.unpack planTxt)
+    ]
+
+-- ---------------------------------------------------------------------------
+-- 2. .kl Frontend: Lexical Hygiene, Static Checking & Lowering
+
+testFrontendHygieneAndSemantics :: IO [TestResult]
+testFrontendHygieneAndSemantics = do
+  -- Inner `let` shadows outer `let` (fixing execline's reverse shadowing!),
+  -- and untrusted `$A` containing literal "$B" is NEVER re-expanded into $B!
+  let hygieneSrc = T.unlines
+        [ "let {"
+        , "  X = \"outer\""
+        , "  X = \"inner\""
+        , "  UNTRUSTED = env.get TAINT"
+        , "  SECRET = \"top-secret\""
+        , "  RAW = '$SECRET literally'"
+        , "}"
+        , "echo $X $UNTRUSTED $RAW"
+        ]
+      os0 = defaultMockOS { simEnv = Map.singleton "TAINT" "$SECRET" }
+
+  -- Non-recursive `def` + `splice` + `or` + `env.take` + `@args`
+  let fullSrc = T.unlines
+        [ "def get_tag {"
+        , "  or { false } { echo \"v1\" }"
+        , "}"
+        , "let {"
+        , "  TAG = capture { get_tag }"
+        , "  TOK = env.take SECRET"
+        , "}"
+        , "splice $TAG == \"v1\" {"
+        , "  env.set MODE \"release\""
+        , "} else {"
+        , "  env.set MODE \"debug\""
+        , "}"
+        , "let { M = env.get MODE }"
+        , "echo $TAG $TOK $M @args"
+        ]
+      os1 = defaultMockOS { simEnv = Map.singleton "SECRET" "s3cr3t" }
+
+  let r1 = case compileSim hygieneSrc [] os0 of
+        Left e         -> Fail "hygiene script compiled" (T.unpack e)
+        Right (c, os)  ->
+          if c == 0 && simStdout os == "inner $SECRET $SECRET literally\n"
+            then Pass "hygiene: inner shadows outer & zero serial cross-injection"
+            else Fail "hygiene" ("got code=" <> show c <> " out=" <> show (simStdout os))
+
+  let r2 = case compileSim fullSrc ["arg1", "arg 2"] os1 of
+        Left e         -> Fail "full .kl script compiled" (T.unpack e)
+        Right (c, os)  ->
+          if c == 0
+             && simStdout os == "v1 s3cr3t release arg1 arg 2\n"
+             && Map.lookup "SECRET" (simEnv os) == Nothing
+            then Pass "full .kl: def + or + capture + env.take + splice + @args"
+            else Fail "full .kl" ("got code=" <> show c <> " out=" <> show (simStdout os) <> " env=" <> show (simEnv os))
+
+  pure [r1, r2]
+
+testStaticErrors :: IO [TestResult]
+testStaticErrors = sequence
+  [ expectCheckFail "rejects unbound $var"
+      "echo $NOPE"
+      "unbound variable '$NOPE'"
+  , expectCheckFail "rejects @list in scalar position"
+      "fs.cd @args\necho hi"
+      "cannot be used where a scalar value is required"
+  , expectCheckFail "rejects $scalar in list position"
+      "let { X = \"a\" }\nfor i in $X { echo $i }"
+      "cannot be used where a list is required"
+  , expectCheckFail "rejects non-final bare external command"
+      "mkdir -p /tmp/x\necho done"
+      "non-final external command"
+  , expectCheckFail "rejects dead code after exec"
+      "exec echo hi\necho dead"
+      "unreachable statement after terminal 'exec'"
+  , expectCheckFail "rejects exec inside splice (safe ifthenelse -s)"
+      "splice \"a\" == \"a\" { exec echo boom }\necho ok"
+      "'exec' is a terminal action and cannot appear inside an open prefix"
+  , expectCheckFail "rejects recursive def cycle"
+      "def a { b }\ndef b { a }\na"
+      "recursive def cycle"
+  , expectCheckFail "rejects jobs=0"
+      "for x in [\"a\"] jobs=0 { echo $x }"
+      "'jobs' must be >= 1"
+  , expectCheckFail "typestate: rejects sec.landlock without sec.no_new_privs"
+      "sec.landlock { ro /usr }\necho ok"
+      "typestate error: 'sec.landlock' requires 'sec.no_new_privs' first"
+  , expectCheckFail "typestate: rejects sec.landlock when only one splice branch sets no_new_privs"
+      "splice \"a\" == \"a\" { sec.no_new_privs } else { env.set X 1 }\nsec.landlock { ro /usr }\necho ok"
+      "typestate error: 'sec.landlock' requires 'sec.no_new_privs' first"
+  , expectCheckFail "typestate: child no_new_privs does not leak to parent"
+      "guard { sec.no_new_privs; exit 0 }\nsec.landlock { ro /usr }\necho ok"
+      "typestate error: 'sec.landlock' requires 'sec.no_new_privs' first"
+  , expectCheckFail "typestate: rejects sec.seccomp without sec.no_new_privs"
+      "sec.seccomp profile=hardened\necho ok"
+      "typestate error: 'sec.seccomp' requires 'sec.no_new_privs' first"
+  , expectCheckFail "typestate: rejects sec.cap_drop after sec.uidgid"
+      "sec.uidgid user=1000 group=1000\nsec.cap_drop all\necho ok"
+      "typestate error: 'sec.cap_drop' cannot appear after 'sec.uidgid'"
+  , expectCheckFail "typestate: rejects privileged port <1024 after sec.uidgid"
+      "sec.uidgid user=1000 group=1000\nfd.listen_tcp 3 \"0.0.0.0:80\"\necho ok"
+      "typestate error: 'fd.listen_tcp' on privileged port <1024"
+  , expectCheckFail "typestate: rejects non-user ns.unshare after sec.uidgid"
+      "sec.uidgid user=1000 group=1000\nns.unshare net\necho ok"
+      "typestate error: unprivileged 'ns.unshare' requires including 'user' namespace"
+  , expectCheckFail "typestate: rejects ns.hostname after sec.uidgid without uts ns"
+      "sec.uidgid user=1000 group=1000\nns.hostname \"box\"\necho ok"
+      "typestate error: 'ns.hostname' after 'sec.uidgid' requires 'ns.unshare ... uts'"
+  , expectCheckFail "typestate: rejects sec.cap_drop when one splice branch calls sec.uidgid"
+      "splice \"a\" == \"a\" { sec.uidgid user=1000 group=1000 } else { env.set X 1 }\nsec.cap_drop all\necho ok"
+      "typestate error: 'sec.cap_drop' cannot appear after 'sec.uidgid'"
+  , expectCheckFail "splice match: rejects exec inside an arm"
+      "splice match \"a\" { \"a\" { exec echo boom } _ { env.set X 1 } }\necho ok"
+      "'exec' is a terminal action and cannot appear inside an open prefix"
+  , expectCheckFail "match: rejects unreachable arm after wildcard '_'"
+      "match \"a\" { _ { echo def } \"a\" { echo late } }"
+      "unreachable match arm after wildcard '_'"
+  , expectCheckFail "typestate: splice match without '_' does not guarantee no_new_privs"
+      "splice match \"a\" { \"a\" { sec.no_new_privs } \"b\" { sec.no_new_privs } }\nsec.landlock { ro /etc }\necho ok"
+      "typestate error: 'sec.landlock' requires 'sec.no_new_privs' first"
+  , expectCheckFail "typestate: splice match rejects cap_drop if any arm calls sec.uidgid"
+      "splice match \"a\" { \"a\" { env.set X 1 } \"b\" { sec.uidgid user=1000 group=1000 } _ { env.set X 2 } }\nsec.cap_drop all\necho ok"
+      "typestate error: 'sec.cap_drop' cannot appear after 'sec.uidgid'"
+  ]
+
+testMatchAndSpliceMatch :: IO [TestResult]
+testMatchAndSpliceMatch = do
+  -- 1. `splice match` mutates parent continuation, supports `|` multi-patterns,
+  --    and guarantees `sec.no_new_privs` when ALL arms (including `_`) set it!
+  let smSrc = T.unlines
+        [ "let { MODE = env.get MODE default=\"dev\" }"
+        , "splice match $MODE {"
+        , "  \"prod\" | \"production\" {"
+        , "    env.set LOG_LEVEL \"warn\""
+        , "    fs.cd /srv/prod"
+        , "    sec.no_new_privs"
+        , "  }"
+        , "  \"staging\" {"
+        , "    env.set LOG_LEVEL \"info\""
+        , "    fs.cd /srv/staging"
+        , "    sec.no_new_privs"
+        , "  }"
+        , "  _ {"
+        , "    env.set LOG_LEVEL \"debug\""
+        , "    fs.cd /srv/dev"
+        , "    sec.no_new_privs"
+        , "  }"
+        , "}"
+        , "sec.landlock { ro /etc }"
+        , "let { L = env.get LOG_LEVEL; D = fs.cwd }"
+        , "match $MODE {"
+        , "  \"prod\" | \"production\" { echo \"prod:$L:$D\" }"
+        , "  \"staging\"             { echo \"stg:$L:$D\" }"
+        , "  _                     { echo \"other:$L:$D\" }"
+        , "}"
+        ]
+      runMode m = compileSim smSrc [] defaultMockOS { simEnv = Map.singleton "MODE" m }
+
+  let rProd = case runMode "production" of
+        Right (0, os) | simStdout os == "prod:warn:/srv/prod\n" && simNoNewPrivs os ->
+          Pass "splice match + match: multi-pattern '|' arm & n-ary typestate join"
+        other -> Fail "splice match production" (show (fmap (\(c, o) -> (c, simStdout o)) other))
+
+      rStg = case runMode "staging" of
+        Right (0, os) | simStdout os == "stg:info:/srv/staging\n" ->
+          Pass "splice match + match: middle arm dispatch"
+        other -> Fail "splice match staging" (show (fmap (\(c, o) -> (c, simStdout o)) other))
+
+      rDef = case runMode "local" of
+        Right (0, os) | simStdout os == "other:debug:/srv/dev\n" ->
+          Pass "splice match + match: wildcard '_' arm dispatch"
+        other -> Fail "splice match wildcard" (show (fmap (\(c, o) -> (c, simStdout o)) other))
+
+  -- 2. Non-tail `match` isolates child state (cd/envSet don't leak to parent)
+  let nonTailMatch = T.unlines
+        [ "match \"hit\" {"
+        , "  \"hit\" { fs.cd /isolated; env.set LEAK \"no\"; exit 0 }"
+        , "  _     { exit 1 }"
+        , "}"
+        , "pwd"
+        ]
+      rIsolated = case compileSim nonTailMatch [] defaultMockOS of
+        Right (0, os) | simStdout os == "/\n" && Map.lookup "LEAK" (simEnv os) == Nothing ->
+          Pass "non-tail match isolates child cwd and env"
+        other -> Fail "non-tail match isolation" (show (fmap (\(c, o) -> (c, simStdout o)) other))
+
+  -- 3. `else splice` chaining on binary splice
+  let chainSplice = T.unlines
+        [ "let { K = env.get K default=\"b\" }"
+        , "splice $K == \"a\" { env.set OUT \"A\" } else splice $K == \"b\" { env.set OUT \"B\" } else { env.set OUT \"C\" }"
+        , "let { O = env.get OUT }"
+        , "echo $O"
+        ]
+      rElseSplice = case compileSim chainSplice [] defaultMockOS of
+        Right (0, os) | simStdout os == "B\n" ->
+          Pass "else splice chains open K -> K prefixes"
+        other -> Fail "else splice" (show (fmap (\(c, o) -> (c, simStdout o)) other))
+
+  -- 4. Plan rendering for splice match & match
+  let rPlan = case parseScript "<match-plan>" smSrc >>= checkScript of
+        Left d -> Fail "match plan check" (T.unpack (formatDiag d))
+        Right checked ->
+          let txt = renderPlan (lowerScript checked)
+          in if T.isInfixOf "splice match" txt
+                && T.isInfixOf "prod | production {" txt
+                && T.isInfixOf "match $v0 {" txt
+               then Pass "plan renders splice match and match cleanly"
+               else Fail "match plan" (T.unpack txt)
+
+  -- 5. Live POSIX test of splice match + match + real Landlock!
+  p <- getProcessID
+  let tmpDir = "/tmp/kline-match-" <> show p
+  createDirectoryIfMissing True tmpDir
+  let outFile = tmpDir </> "match.txt"
+      posixMatchSrc = T.unlines
+        [ "let { TIER = env.get TIER default=\"staging\" }"
+        , "splice match $TIER {"
+        , "  \"prod\" | \"production\" { env.set LVL \"warn\";  sec.rlimit core=0; sec.no_new_privs }"
+        , "  \"staging\"             { env.set LVL \"info\";  sec.rlimit core=0; sec.no_new_privs }"
+        , "  _                     { env.set LVL \"debug\"; sec.rlimit core=0; sec.no_new_privs }"
+        , "}"
+        , "sec.landlock { ro /etc; rx /usr /lib /lib64 /bin; rw \"" <> T.pack tmpDir <> "\" /dev/null }"
+        , "let { LVL = env.get LVL }"
+        , "fd.redir 1 > \"" <> T.pack outFile <> "\""
+        , "match $TIER {"
+        , "  \"prod\" | \"production\" { printf \"P:%s\" $LVL }"
+        , "  \"staging\"             { printf \"S:%s\" $LVL }"
+        , "  _                     { printf \"D:%s\" $LVL }"
+        , "}"
+        ]
+  rPosix <- case parseScript "<posix-match>" posixMatchSrc >>= checkScript of
+    Left d -> pure (Fail "posix match check" (T.unpack (formatDiag d)))
+    Right checked -> do
+      hFlush stdout >> hFlush stderr
+      cp <- forkProcess $ do
+        c <- runPosix [] (lowerScript checked)
+        exitImmediately (if c == 0 then ExitSuccess else ExitFailure c)
+      mstat <- getProcessStatus True False cp
+      got <- readFile outFile
+      case mstat of
+        Just (Exited ExitSuccess) | got == "S:info" ->
+          pure (Pass "linux posix: splice match + Landlock typestate + tail match")
+        _ -> pure (Fail "posix match" ("status=" <> show mstat <> " got=" <> show got))
+  removeDirectoryRecursive tmpDir
+
+  pure [rProd, rStg, rDef, rIsolated, rElseSplice, rPlan, rPosix]
+
+testSliceASimAndTypestate :: IO [TestResult]
+testSliceASimAndTypestate = do
+  -- Both splice branches setting no_new_privs satisfies typestate join!
+  let bothBranches = T.unlines
+        [ "splice \"a\" == \"a\" { sec.no_new_privs; env.set B 1 } else { sec.no_new_privs; env.set B 2 }"
+        , "sec.landlock { ro /etc }"
+        , "sec.rlimit nofile=128 as=256MiB core=0 cpu=10s"
+        , "proc.subreaper"
+        , "proc.pdeathsig TERM"
+        , "fd.lock 3 exclusive nonblock=true"
+        , "echo ok"
+        ]
+  let rJoin = case compileSim bothBranches [] defaultMockOS of
+        Left e -> Fail "typestate splice join" (T.unpack e)
+        Right (c, os) ->
+          if c == 0
+             && simNoNewPrivs os
+             && simSubreaper os
+             && simPdeathsig os == Just SigTerm
+             && Map.lookup RlimNofile (simRlimits os) == Just 128
+             && Map.lookup RlimAs (simRlimits os) == Just (256 * 1024 * 1024)
+             && Map.lookup (Fd 3) (simLockedFds os) == Just LockExclusive
+            then Pass "sim + typestate: splice join, rlimit units, subreaper, pdeathsig, fd.lock"
+            else Fail "sim + typestate" ("code=" <> show c <> " rlimits=" <> show (simRlimits os))
+
+  -- Sim Landlock path enforcement: allowed ro read succeeds, blocked path denied, ro write denied!
+  let llReadOk = T.unlines
+        [ "sec.no_new_privs"
+        , "sec.landlock { ro /allowed }"
+        , "fd.redir 0 < /allowed/a.txt"
+        , "cat"
+        ]
+      llReadDeny = T.unlines
+        [ "sec.no_new_privs"
+        , "sec.landlock { ro /allowed }"
+        , "fd.redir 0 < /secret/b.txt"
+        , "cat"
+        ]
+      llWriteDeny = T.unlines
+        [ "sec.no_new_privs"
+        , "sec.landlock { ro /allowed }"
+        , "fd.redir 1 > /allowed/out.txt"
+        , "echo hi"
+        ]
+      osFiles = defaultMockOS
+        { simFiles = Map.fromList [("/allowed/a.txt", "safe\n"), ("/secret/b.txt", "secret\n")] }
+
+  let rLl1 = case compileSim llReadOk [] osFiles of
+        Right (0, os) | simStdout os == "safe\n" -> Pass "sim landlock: allows read under ro root"
+        other -> Fail "sim landlock read ok" (show (fmap fst other))
+      rLl2 = case compileSim llReadDeny [] osFiles of
+        Right (111, _) -> Pass "sim landlock: denies read outside ro root"
+        other -> Fail "sim landlock read deny" (show (fmap fst other))
+      rLl3 = case compileSim llWriteDeny [] osFiles of
+        Right (111, _) -> Pass "sim landlock: denies write under ro root"
+        other -> Fail "sim landlock write deny" (show (fmap fst other))
+
+  -- Parent no_new_privs inherited by child block!
+  let childInherits = T.unlines
+        [ "sec.no_new_privs"
+        , "guard { sec.landlock { ro /allowed; scope signals }; exit 0 }"
+        , "echo parent-ok"
+        ]
+      rInherit = case compileSim childInherits [] osFiles of
+        Right (0, os) | simStdout os == "parent-ok\n" && null (simLandlock os) ->
+          Pass "typestate + sim: child inherits no_new_privs without leaking landlock to parent"
+        other -> Fail "child inherits no_new_privs" (show (fmap fst other))
+
+  pure [rJoin, rLl1, rLl2, rLl3, rInherit]
+
+testSliceBSimAndTypestate :: IO [TestResult]
+testSliceBSimAndTypestate = do
+  -- Full valid privileged-to-sandboxed flow:
+  -- pre-bind port 80 & unix socket -> keep NET_BIND_SERVICE -> uidgid -> user+uts unshare -> hostname -> no_new_privs -> seccomp -> cgroup + defer cgroup_kill!
+  let validFlow = T.unlines
+        [ "fd.listen_tcp 3 \"0.0.0.0:80\""
+        , "fd.listen_unix 4 \"/run/app.sock\""
+        , "sec.cap_drop all keep=[NET_BIND_SERVICE]"
+        , "sec.uidgid user=1000 group=1000"
+        , "fd.listen_tcp 5 \"0.0.0.0:443\""
+        , "ns.unshare user net uts"
+        , "ns.hostname \"kline-sandbox\""
+        , "sec.no_new_privs"
+        , "sec.seccomp profile=hardened"
+        , "proc.cgroup \"/sys/fs/cgroup/kline-job\""
+        , "defer { proc.cgroup_kill \"/sys/fs/cgroup/kline-job\"; exit 0 }"
+        , "echo ok"
+        ]
+  let rSim = case compileSim validFlow [] defaultMockOS of
+        Left e -> Fail "slice B sim full flow" (T.unpack e)
+        Right (c, os) ->
+          if c == 0
+             && simStdout os == "ok\n"
+             && simUidGid os == Just ("1000", "1000")
+             && simKeptCaps os == Just [CapNetBindService]
+             && simSeccomp os == [SeccompByProfile SeccompHardened]
+             && simNamespaces os == [NsUser, NsNet, NsUts]
+             && simHostname os == "kline-sandbox"
+             && simCgroup os == Just "/sys/fs/cgroup/kline-job"
+             && simCgroupKills os == ["/sys/fs/cgroup/kline-job"]
+             && Map.lookup (Fd 3) (simFds os) == Just "tcp://0.0.0.0:80"
+             && Map.lookup (Fd 4) (simFds os) == Just "unix:///run/app.sock"
+            then Pass "slice B sim + typestate: pre-bind, cap_drop, uidgid, unshare, hostname, seccomp, cgroup"
+            else Fail "slice B sim" ("code=" <> show c <> " uid=" <> show (simUidGid os) <> " cgKills=" <> show (simCgroupKills os))
+
+  let rPlan = case parseScript "<sliceb-plan>" validFlow >>= checkScript of
+        Left d -> Fail "slice B plan check" (T.unpack (formatDiag d))
+        Right checked ->
+          let txt = renderPlan (lowerScript checked)
+          in if T.isInfixOf "sec.seccomp profile=hardened" txt
+                && T.isInfixOf "ns.unshare user net uts" txt
+                && T.isInfixOf "proc.cgroup_kill" txt
+               then Pass "slice B plan renders seccomp, unshare, and cgroup_kill"
+               else Fail "slice B plan" (T.unpack txt)
+
+  pure [rSim, rPlan]
+
+-- ---------------------------------------------------------------------------
+-- 3. Real POSIX integration tests (via runPosix on actual Linux syscalls!)
+
+testPosixIntegration :: IO [TestResult]
+testPosixIntegration = do
+  p <- getProcessID
+  let tmpDir = "/tmp/kline-test-" <> show p
+  createDirectoryIfMissing True tmpDir
+  let outFile = tmpDir </> "out.txt"
+      envFile = tmpDir </> "app.env"
+  writeFile envFile "LOADED_KEY=from-envfile\n# comment\nQUOTED=\"hello world\"\n"
+
+  let posixSrc = T.unlines
+        [ "env.load \"" <> T.pack envFile <> "\""
+        , "let {"
+        , "  V = env.get LOADED_KEY"
+        , "  Q = env.get QUOTED"
+        , "  CAP = capture {"
+        , "    fd.heredoc 0 \"line1\\nline2\\n\""
+        , "    pipe { cat } { grep \"line2\" }"
+        , "  }"
+        , "}"
+        , "splice $V == \"from-envfile\" {"
+        , "  env.set SPLICED \"yes\""
+        , "} else {"
+        , "  env.set SPLICED \"no\""
+        , "}"
+        , "let { S = env.get SPLICED }"
+        , "fd.redir 1 > \"" <> T.pack outFile <> "\""
+        , "try_exec { /nonexistent/kline/binary }"
+        , "chain /usr/bin/env KLINE_CHAIN=ok"
+        , "run printf \"%s|%s|%s|%s\\n\" $V $Q $CAP $S"
+        , "for item in [\"x\", \"y\"] jobs=2 {"
+        , "  echo \"item=$item\""
+        , "}"
+        ]
+
+  let runPosixIsolated args prog = do
+        hFlush stdout
+        hFlush stderr
+        childPid <- forkProcess $ do
+          c <- runPosix args prog
+          exitImmediately (if c == 0 then ExitSuccess else ExitFailure c)
+        mstat <- getProcessStatus True False childPid
+        pure $ case mstat of
+          Just (Exited ExitSuccess)     -> 0
+          Just (Exited (ExitFailure c)) -> c
+          _                             -> 111
+
+  r <- case parseScript "<posix-test>" posixSrc >>= checkScript of
+    Left d -> pure (Fail "posix script parse/check" (T.unpack (formatDiag d)))
+    Right checked -> do
+      code <- runPosixIsolated [] (lowerScript checked)
+      contents <- readFile outFile
+      let ls = lines contents
+          okFirst = "from-envfile|hello world|line2|yes" `elem` ls
+          okX     = "item=x" `elem` ls
+          okY     = "item=y" `elem` ls
+      if code == 0 && okFirst && okX && okY
+        then pure (Pass "posix integration: env.load + memfd heredoc + pipe + capture + splice + fd.redir + try_exec + for jobs=2")
+        else pure (Fail "posix integration" ("code=" <> show code <> " contents=" <> show contents))
+
+  -- Also test `chain` + terminal `exec` inside a forked process (real execve vanishes!)
+  let chainSrc = T.unlines
+        [ "fd.redir 1 > \"" <> T.pack (tmpDir </> "chain.txt") <> "\""
+        , "chain /usr/bin/env CHAINED_VAR=42"
+        , "/bin/sh -c 'printf %s \"$CHAINED_VAR\"'"
+        ]
+  rChain <- case parseScript "<chain-test>" chainSrc >>= checkScript of
+    Left d -> pure (Fail "posix chain parse/check" (T.unpack (formatDiag d)))
+    Right checked -> do
+      code <- runPosixIsolated [] (lowerScript checked)
+      cOut <- readFile (tmpDir </> "chain.txt")
+      assertEq "posix chain + real execve handoff" (0, "42") (code, cOut)
+
+  removeDirectoryRecursive tmpDir
+  pure [r, rChain]
+
+testPosixSliceA :: IO [TestResult]
+testPosixSliceA = do
+  p <- getProcessID
+  let tmpDir     = "/tmp/kline-slicea-" <> show p
+      allowedDir = tmpDir </> "allowed"
+      secretDir  = tmpDir </> "secret"
+      outDir     = tmpDir </> "out"
+  createDirectoryIfMissing True allowedDir
+  createDirectoryIfMissing True secretDir
+  createDirectoryIfMissing True outDir
+  writeFile (allowedDir </> "ok.txt") "allowed-content"
+  writeFile (secretDir </> "nope.txt") "secret-content"
+  writeFile (tmpDir </> "lockfile") ""
+
+  let runIso prog = do
+        hFlush stdout
+        hFlush stderr
+        childPid <- forkProcess $ do
+          c <- runPosix [] prog
+          exitImmediately (if c == 0 then ExitSuccess else ExitFailure c)
+        mstat <- getProcessStatus True False childPid
+        pure $ case mstat of
+          Just (Exited ExitSuccess)     -> 0
+          Just (Exited (ExitFailure c)) -> c
+          _                             -> 111
+
+      runKl src = case parseScript "<slicea>" src >>= checkScript of
+        Left d  -> pure (Left (formatDiag d))
+        Right c -> Right <$> runIso (lowerScript c)
+
+  -- 1. Real Linux Landlock sandbox enforcement (allow ro read, block secret read & ro write)
+  let llOut = outDir </> "ll.txt"
+      llSrc = T.unlines
+        [ "sec.no_new_privs"
+        , "sec.landlock {"
+        , "  ro \"" <> T.pack allowedDir <> "\" /etc"
+        , "  rx /usr /lib /lib64 /bin"
+        , "  rw \"" <> T.pack outDir <> "\" /dev/null"
+        , "  scope signals abstract_unix"
+        , "}"
+        , "let {"
+        , "  OK = capture { cat \"" <> T.pack (allowedDir </> "ok.txt") <> "\" }"
+        , "}"
+        , "try SECRET_RC = { fd.redir 2 > /dev/null; cat \"" <> T.pack (secretDir </> "nope.txt") <> "\" }"
+        , "try WRITE_RC  = { fd.redir 2 > /dev/null; /bin/sh -c 'echo x > \"" <> T.pack (allowedDir </> "new.txt") <> "\"' }"
+        , "fd.redir 1 > \"" <> T.pack llOut <> "\""
+        , "printf \"%s|%s|%s\" $OK $SECRET_RC $WRITE_RC"
+        ]
+  rLandlock <- do
+    res <- runKl llSrc
+    case res of
+      Left e -> pure (Fail "linux landlock real enforcement" (T.unpack e))
+      Right 0 -> do
+        got <- readFile llOut
+        let parts = T.splitOn "|" (T.pack got)
+        case parts of
+          ["allowed-content", "1", wRc] | wRc /= "0" && wRc /= "111" ->
+            pure (Pass "linux landlock: allowed ro read, kernel blocked secret read & ro write")
+          _ -> pure (Fail "linux landlock" ("unexpected output: " <> show got))
+      Right c -> pure (Fail "linux landlock" ("exit code " <> show c))
+
+  -- 1b. Real Linux Landlock network restriction (`net none` blocks TCP bind!)
+  let llNetSrc = T.unlines
+        [ "sec.no_new_privs"
+        , "sec.landlock { net none }"
+        , "guard ! { fd.redir 2 > /dev/null; python3 -c 'import socket; s=socket.socket(); s.bind((\"127.0.0.1\", 0))' }"
+        , "exit 0"
+        ]
+  rLandlockNet <- do
+    res <- runKl llNetSrc
+    case res of
+      Right 0 -> pure (Pass "linux landlock net: 'net none' blocks TCP bind at kernel level")
+      other   -> pure (Fail "linux landlock net" (show other))
+
+  -- 2. Real sealed memfd immutability (F_SEAL_WRITE blocks writes to heredoc fd!)
+  let sealSrc = T.unlines
+        [ "fd.heredoc 3 \"immutable-data\""
+        , "let { GOT = capture { fd.copy 0 <- 3; cat } }"
+        , "guard { if $GOT == \"immutable-data\" { exit 0 } else { exit 1 } }"
+        , "guard ! { fd.redir 2 > /dev/null; /bin/sh -c 'echo tamper >&3' }"
+        , "exit 0"
+        ]
+  rSeal <- do
+    res <- runKl sealSrc
+    case res of
+      Right 0 -> pure (Pass "linux sealed memfd: readable and kernel blocks write (F_SEAL_WRITE)")
+      other   -> pure (Fail "linux sealed memfd" (show other))
+
+  -- 3. Real flock contention (exclusive lock blocks nonblock exclusive child)
+  let lockPath = tmpDir </> "lockfile"
+      lockSrc = T.unlines
+        [ "fd.open 3 rw \"" <> T.pack lockPath <> "\""
+        , "fd.lock 3 exclusive"
+        , "guard ! { fd.redir 2 > /dev/null; fd.open 4 rw \"" <> T.pack lockPath <> "\"; fd.lock 4 exclusive nonblock=true; exit 0 }"
+        , "exit 0"
+        ]
+  rLock <- do
+    res <- runKl lockSrc
+    case res of
+      Right 0 -> pure (Pass "linux fd.lock: exclusive flock blocks nonblock contending child")
+      other   -> pure (Fail "linux fd.lock" (show other))
+
+  -- 4. Real rlimit enforcement (nofile=64, core=0)
+  let rlimOut = outDir </> "rlim.txt"
+      rlimSrc = T.unlines
+        [ "sec.rlimit nofile=64 core=0"
+        , "fd.redir 1 > \"" <> T.pack rlimOut <> "\""
+        , "/bin/sh -c 'printf \"%s|%s\" \"$(ulimit -n)\" \"$(ulimit -c)\"'"
+        ]
+  rRlim <- do
+    res <- runKl rlimSrc
+    case res of
+      Right 0 -> do
+        got <- readFile rlimOut
+        assertEq "linux sec.rlimit applies nofile=64 and core=0" "64|0" got
+      other -> pure (Fail "linux sec.rlimit" (show other))
+
+  -- 5. Real pidfd + poll() timeout (kills slow child with exit 124; fast child returns 0)
+  let toFailSrc = "timeout 120ms sig=KILL { sleep 10 }"
+      toOkSrc   = "timeout 2s { true }"
+  rToFail <- do
+    res <- runKl toFailSrc
+    assertEq "linux pidfd timeout terminates slow child with 124" (Right 124) res
+  rToOk <- do
+    res <- runKl toOkSrc
+    assertEq "linux pidfd timeout returns 0 for fast child" (Right 0) res
+
+  -- 6. Real proc.subreaper + proc.pdeathsig + NoNewPrivs in /proc/self/status
+  let procOut = outDir </> "proc.txt"
+      procSrc = T.unlines
+        [ "proc.subreaper"
+        , "proc.pdeathsig TERM"
+        , "sec.no_new_privs"
+        , "fd.redir 1 > \"" <> T.pack procOut <> "\""
+        , "pipe { cat /proc/self/status } { grep \"NoNewPrivs\" }"
+        ]
+  rProc <- do
+    res <- runKl procSrc
+    case res of
+      Right 0 -> do
+        got <- T.strip . T.pack <$> readFile procOut
+        assertTrue "linux proc.subreaper + pdeathsig + NoNewPrivs:1"
+          (T.isSuffixOf "1" got) (T.unpack got)
+      other -> pure (Fail "linux proc attrs" (show other))
+
+  removeDirectoryRecursive tmpDir
+  pure [rLandlock, rLandlockNet, rSeal, rLock, rRlim, rToFail, rToOk, rProc]
+
+testPosixSliceB :: IO [TestResult]
+testPosixSliceB = do
+  p <- getProcessID
+  let tmpDir = "/tmp/kline-sliceb-" <> show p
+  createDirectoryIfMissing True tmpDir
+
+  let runIso prog = do
+        hFlush stdout
+        hFlush stderr
+        childPid <- forkProcess $ do
+          c <- runPosix [] prog
+          exitImmediately (if c == 0 then ExitSuccess else ExitFailure c)
+        mstat <- getProcessStatus True False childPid
+        pure $ case mstat of
+          Just (Exited ExitSuccess)     -> 0
+          Just (Exited (ExitFailure c)) -> c
+          _                             -> 111
+
+      runKl src = case parseScript "<sliceb>" src >>= checkScript of
+        Left d  -> pure (Left (formatDiag d))
+        Right c -> Right <$> runIso (lowerScript c)
+
+  -- 1. Real rootless user + net + uts namespaces + hostname!
+  let nsOut = tmpDir </> "ns.txt"
+      nsSrc = T.unlines
+        [ "ns.unshare user net uts"
+        , "ns.hostname \"kline-box\""
+        , "let {"
+        , "  UID  = capture { id -u }"
+        , "  HOST = capture { hostname }"
+        , "}"
+        , "fd.redir 1 > \"" <> T.pack nsOut <> "\""
+        , "printf \"%s|%s\" $UID $HOST"
+        ]
+  rNs <- do
+    res <- runKl nsSrc
+    case res of
+      Right 0 -> do
+        got <- readFile nsOut
+        assertEq "linux rootless ns.unshare user+net+uts + ns.hostname" "0|kline-box" got
+      other -> pure (Fail "linux ns.unshare" (show other))
+
+  -- 2. Real capability handoff: pre-bind TCP socket on fd 3 BEFORE Landlock `net none`!
+  let tcpOut = tmpDir </> "tcp.txt"
+      tcpSrc = T.unlines
+        [ "fd.listen_tcp 3 \"127.0.0.1:0\""
+        , "sec.no_new_privs"
+        , "sec.landlock { net none }"
+        , "fd.redir 1 > \"" <> T.pack tcpOut <> "\""
+        , "python3 -c 'import socket, errno; s=socket.fromfd(3, socket.AF_INET, socket.SOCK_STREAM); ip, port = s.getsockname(); ok_listen = s.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN); s2=socket.socket(); blocked=False\ntry:\n s2.bind((\"127.0.0.1\", 0))\nexcept PermissionError:\n blocked=True\nprint(f\"{ip}:{port>0}:{ok_listen}:{blocked}\", end=\"\")'"
+        ]
+  rTcp <- do
+    res <- runKl tcpSrc
+    case res of
+      Right 0 -> do
+        got <- readFile tcpOut
+        assertEq "linux fd.listen_tcp pre-bind survives Landlock net none while new bind is blocked" "127.0.0.1:True:1:True" got
+      other -> pure (Fail "linux fd.listen_tcp + landlock" (show other))
+
+  -- 3. Real UNIX socket activation: pre-bind on fd 4, connect + accept round-trip!
+  let sockPath = tmpDir </> "app.sock"
+      unixOut  = tmpDir </> "unix.txt"
+      unixSrc  = T.unlines
+        [ "fd.listen_unix 4 \"" <> T.pack sockPath <> "\""
+        , "fd.redir 1 > \"" <> T.pack unixOut <> "\""
+        , "python3 -c 'import socket; srv=socket.fromfd(4, socket.AF_UNIX, socket.SOCK_STREAM); cli=socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); cli.connect(\"" <> T.pack sockPath <> "\"); conn,_=srv.accept(); cli.sendall(b\"ping\"); print(conn.recv(4).decode(), end=\"\")'"
+        ]
+  rUnix <- do
+    res <- runKl unixSrc
+    case res of
+      Right 0 -> do
+        got <- readFile unixOut
+        assertEq "linux fd.listen_unix accepts client connection on pre-bound fd" "ping" got
+      other -> pure (Fail "linux fd.listen_unix" (show other))
+
+  -- 4. Real seccomp cBPF enforcement (`profile=hardened` blocks ptrace & io_uring_setup with EPERM!)
+  let scOut = tmpDir </> "seccomp.txt"
+      scSrc = T.unlines
+        [ "sec.no_new_privs"
+        , "sec.seccomp profile=hardened"
+        , "fd.redir 1 > \"" <> T.pack scOut <> "\""
+        , "python3 -c 'import ctypes, errno; libc=ctypes.CDLL(\"libc.so.6\", use_errno=True); rc1=libc.syscall(101, 0, 0, 0, 0); e1=ctypes.get_errno(); rc2=libc.syscall(425, 1, 0); e2=ctypes.get_errno(); status=[l for l in open(\"/proc/self/status\") if l.startswith(\"Seccomp:\")][0].strip(); print(f\"{rc1}:{e1==errno.EPERM}|{rc2}:{e2==errno.EPERM}|{status}\", end=\"\")'"
+        ]
+  rSeccomp <- do
+    res <- runKl scSrc
+    case res of
+      Right 0 -> do
+        got <- readFile scOut
+        assertEq "linux sec.seccomp hardened blocks ptrace & io_uring with EPERM (Seccomp: 2)" "-1:True|-1:True|Seccomp:\t2" got
+      other -> pure (Fail "linux sec.seccomp" (show other))
+
+  -- 5. Real `sec.cap_drop all` inside a rootless user namespace (drops full userns CapEff to 0!)
+  let capOut = tmpDir </> "cap.txt"
+      capSrc = T.unlines
+        [ "ns.unshare user"
+        , "sec.cap_drop all"
+        , "fd.redir 1 > \"" <> T.pack capOut <> "\""
+        , "pipe { cat /proc/self/status } { grep \"CapEff\" }"
+        ]
+  rCap <- do
+    res <- runKl capSrc
+    case res of
+      Right 0 -> do
+        got <- T.strip . T.pack <$> readFile capOut
+        assertEq "linux sec.cap_drop all zeroes CapEff in rootless userns" "CapEff:\t0000000000000000" got
+      other -> pure (Fail "linux sec.cap_drop" (show other))
+
+  removeDirectoryRecursive tmpDir
+  pure [rNs, rTcp, rUnix, rSeccomp, rCap]
+
+-- ---------------------------------------------------------------------------
+-- 4. Rootless mounts, static meta, multi-entry recipes, include & Kline.Hooks
+
+testMountsAndTypestate :: IO [TestResult]
+testMountsAndTypestate = do
+  -- Static typestate rejections
+  rTmpfsNeedNs <- expectCheckFail "typestate rejects ns.tmpfs without ns.unshare mount"
+    "ns.tmpfs /work size=16MiB\nexit 0\n"
+    "requires 'ns.unshare ... mount' first"
+
+  rBindRoNeedNs <- expectCheckFail "typestate rejects ns.bind_ro without ns.unshare mount"
+    "ns.unshare user net\nns.bind_ro /src /dst\nexit 0\n"
+    "requires 'ns.unshare ... mount' first"
+
+  rBindRwNeedNs <- expectCheckFail "typestate rejects ns.bind_rw without ns.unshare mount"
+    "ns.bind_rw /src /dst\nexit 0\n"
+    "requires 'ns.unshare ... mount' first"
+
+  rSplicePartialMount <- expectCheckFail "typestate rejects ns.tmpfs when only one splice branch unshares mount"
+    (T.unlines
+      [ "let { M = \"1\" }"
+      , "splice $M == \"1\" {"
+      , "  ns.unshare user mount"
+      , "} else {"
+      , "  ns.unshare user"
+      , "}"
+      , "ns.tmpfs /work"
+      , "exit 0"
+      ])
+    "requires 'ns.unshare ... mount' first"
+
+  -- Sim semantics: tmpfs clears target, bind_ro maps files & blocks write, bind_rw allows write
+  let simSrcClean = T.unlines
+        [ "ns.unshare user mount"
+        , "ns.tmpfs /work size=8MiB"
+        , "ns.bind_ro /src /work/src"
+        , "ns.bind_rw /rw /work/rw"
+        , "let {"
+        , "  RO_DATA = capture { fd.redir 0 < /work/src/a.txt; cat }"
+        , "}"
+        , "try RO_WRITE_RC = { fd.redir 1 > /work/src/new.txt; echo nope }"
+        , "guard { fd.redir 1 > /work/rw/out.txt; printf ok }"
+        , "let { RW_DATA = capture { fd.redir 0 < /work/rw/out.txt; cat } }"
+        , "printf \"$RO_DATA|$RO_WRITE_RC|$RW_DATA\""
+        ]
+      os0 = defaultMockOS
+        { simFiles = Map.fromList
+            [ ("/work/stale.txt", "old")
+            , ("/src/a.txt", "hello-ro")
+            , ("/rw/init.txt", "init")
+            ]
+        }
+  rSim <- case compileSim simSrcClean [] os0 of
+    Left e -> pure (Fail "sim mount helpers" (T.unpack e))
+    Right (rc, os1) ->
+      let expectedMounts =
+            [ SimTmpfs "/work" (Just (8 * 1024 * 1024))
+            , SimBind "/src" "/work/src" True
+            , SimBind "/rw" "/work/rw" False
+            ]
+          staleGone = not (Map.member "/work/stale.txt" (simFiles os1))
+      in assertEq "sim ns.tmpfs + ns.bind_ro + ns.bind_rw semantics"
+           (0, "hello-ro|111|ok", True, expectedMounts)
+           (rc, simStdout os1, staleGone, simMounts os1)
+
+  rPlan <- case parseScript "<mount-plan>" simSrcClean >>= checkScript of
+    Left d -> pure (Fail "mount plan" (T.unpack (formatDiag d)))
+    Right c ->
+      let txt = renderPlan (lowerScript c)
+      in assertTrue "plan renders ns.tmpfs, ns.bind_ro, ns.bind_rw"
+           (T.isInfixOf "ns.tmpfs /work size=8388608" txt
+              && T.isInfixOf "ns.bind_ro /src /work/src" txt
+              && T.isInfixOf "ns.bind_rw /rw /work/rw" txt)
+           (T.unpack txt)
+
+  -- Real Linux rootless user+mount namespace with tmpfs + bind_ro (EROFS) + bind_rw!
+  p <- getProcessID
+  let tmpDir  = "/tmp/kline-mounts-" <> show p
+      workDir = tmpDir </> "work"
+      srcDir  = tmpDir </> "src"
+      rwDir   = tmpDir </> "rw"
+      outFile = tmpDir </> "result.txt"
+  createDirectoryIfMissing True workDir
+  createDirectoryIfMissing True srcDir
+  createDirectoryIfMissing True rwDir
+  writeFile (workDir </> "host-stale.txt") "should-be-hidden"
+  writeFile (srcDir </> "ro.txt") "from-ro-bind"
+
+  let linuxMountSrc = T.unlines
+        [ "ns.unshare user mount"
+        , "ns.tmpfs \"" <> T.pack workDir <> "\" size=16MiB"
+        , "run mkdir -p \"" <> T.pack (workDir </> "src") <> "\" \"" <> T.pack (workDir </> "rw") <> "\""
+        , "ns.bind_ro \"" <> T.pack srcDir <> "\" \"" <> T.pack (workDir </> "src") <> "\""
+        , "ns.bind_rw \"" <> T.pack rwDir <> "\" \"" <> T.pack (workDir </> "rw") <> "\""
+        , "guard ! { test -f \"" <> T.pack (workDir </> "host-stale.txt") <> "\" }"
+        , "let { RO = capture { cat \"" <> T.pack (workDir </> "src" </> "ro.txt") <> "\" } }"
+        , "try RO_WR = { fd.redir 2 > /dev/null; /bin/sh -c 'echo x > \"$1/tamper.txt\"' _ \"" <> T.pack (workDir </> "src") <> "\" }"
+        , "run /bin/sh -c 'printf writable > \"$1/written.txt\"' _ \"" <> T.pack (workDir </> "rw") <> "\""
+        , "fd.redir 1 > \"" <> T.pack outFile <> "\""
+        , "printf \"%s|%s\" $RO $RO_WR"
+        ]
+
+  rLinux <- case parseScript "<linux-mounts>" linuxMountSrc >>= checkScript of
+    Left d -> pure (Fail "linux rootless mounts parse/check" (T.unpack (formatDiag d)))
+    Right c -> do
+      hFlush stdout
+      hFlush stderr
+      childPid <- forkProcess $ do
+        rc <- runPosix [] (lowerScript c)
+        exitImmediately (if rc == 0 then ExitSuccess else ExitFailure rc)
+      mstat <- getProcessStatus True False childPid
+      let code = case mstat of
+            Just (Exited ExitSuccess)     -> 0
+            Just (Exited (ExitFailure n)) -> n
+            _                             -> 111
+      if code /= 0
+        then pure (Fail "linux rootless mounts" ("exit code " <> show code))
+        else do
+          gotOut <- readFile outFile
+          rwGot  <- readFile (rwDir </> "written.txt")
+          case T.splitOn "|" (T.pack gotOut) of
+            ["from-ro-bind", roWr] | roWr /= "0" && rwGot == "writable" ->
+              pure (Pass "linux rootless ns.tmpfs + ns.bind_ro (EROFS enforced) + ns.bind_rw")
+            _ ->
+              pure (Fail "linux rootless mounts" ("gotOut=" <> show gotOut <> " rwGot=" <> show rwGot))
+
+  removeDirectoryRecursive tmpDir
+  pure [rTmpfsNeedNs, rBindRoNeedNs, rBindRwNeedNs, rSplicePartialMount, rSim, rPlan, rLinux]
+
+testMetaAndMultiEntry :: IO [TestResult]
+testMetaAndMultiEntry = do
+  let recipeSrc = T.unlines
+        [ "meta {"
+        , "  name = \"widget\""
+        , "  version = \"2.0.1\""
+        , "  release = 3"
+        , "  stable = true"
+        , "  tags = [\"alpha\", \"beta\"]"
+        , "  sandbox = { network = false, mem = 512 }"
+        , "}"
+        , "def set_banner {"
+        , "  env.set BANNER \"shared\""
+        , "}"
+        , "entry build {"
+        , "  set_banner"
+        , "  let {"
+        , "    N = meta.get name"
+        , "    V = meta.get version"
+        , "    B = env.get BANNER"
+        , "  }"
+        , "  printf \"build:$N:$V:$B\""
+        , "}"
+        , "entry test {"
+        , "  let { T = meta.list tags }"
+        , "  echo @T"
+        , "}"
+        , "entry default {"
+        , "  let { R = meta.get release }"
+        , "  printf \"default:$R\""
+        , "}"
+        ]
+
+  rMod <- case parseScript "<recipe>" recipeSrc >>= checkModule of
+    Left d -> pure (Fail "multi-entry recipe check" (T.unpack (formatDiag d)))
+    Right m -> do
+      let jsonTxt = renderMetaJson (cmMeta m)
+          kvTxt   = renderMetaKV (cmMeta m)
+          okMeta  = Map.lookup "name" (cmMeta m) == Just (MetaStr "widget")
+                 && Map.lookup "release" (cmMeta m) == Just (MetaInt 3)
+                 && Map.lookup "stable" (cmMeta m) == Just (MetaBool True)
+                 && T.isInfixOf "\"name\": \"widget\"" jsonTxt
+                 && T.isInfixOf "\"network\": false" jsonTxt
+                 && T.isInfixOf "tags = alpha" kvTxt
+                 && T.isInfixOf "sandbox.mem = 512" kvTxt
+          runE me = case selectEntry me m of
+            Left err -> Left err
+            Right c  -> let (rc, os) = runSim defaultMockOS (lowerScript c) in Right (rc, simStdout os)
+      assertEq "meta JSON/KV + meta.get/meta.list + shared def across entries"
+        (True, Right (0, "build:widget:2.0.1:shared"), Right (0, "alpha beta\n"), Right (0, "default:3"))
+        (okMeta, runE (Just "build"), runE (Just "test"), runE Nothing)
+
+  -- Static errors for meta & entries
+  rNoVarInMeta <- expectCheckFail "meta rejects dynamic $var"
+    "meta { name = $FOO }\nexit 0\n"
+    "static literal"
+
+  rMissingMetaKey <- expectCheckFail "meta.get rejects missing key"
+    "meta { name = \"x\" }\nlet { V = meta.get missing }\necho $V\n"
+    "metadata key 'missing'"
+
+  rNonListMeta <- expectCheckFail "meta.list rejects scalar key"
+    "meta { name = \"x\" }\nlet { L = meta.list name }\necho @L\n"
+    "not a scalar list"
+
+  rDupEntry <- case parseScript "<dup>" "entry a { exit 0 }\nentry a { exit 0 }\n" >>= checkModule of
+    Left d | T.isInfixOf "duplicate entry 'a'" (formatDiag d) ->
+      pure (Pass "checkModule rejects duplicate entry names")
+    other -> pure (Fail "duplicate entry" (show other))
+
+  rMixTopEntry <- case parseScript "<mix>" "echo hi\nentry a { exit 0 }\n" >>= checkModule of
+    Left d | T.isInfixOf "cannot mix top-level" (formatDiag d) ->
+      pure (Pass "checkModule rejects mixing top-level code with entry blocks")
+    other -> pure (Fail "mix top+entry" (show other))
+
+  rAmbigEntry <- case parseScript "<ambig>" "entry a { exit 0 }\nentry b { exit 0 }\n" >>= checkModule of
+    Right m -> case selectEntry Nothing m of
+      Left msg | T.isInfixOf "requires --entry=" msg ->
+        pure (Pass "selectEntry requires --entry when multiple entries exist without default")
+      other -> pure (Fail "ambiguous entry" (show other))
+    Left d -> pure (Fail "ambiguous entry parse" (T.unpack (formatDiag d)))
+
+  pure [rMod, rNoVarInMeta, rMissingMetaKey, rNonListMeta, rDupEntry, rMixTopEntry, rAmbigEntry]
+
+testIncludeAndHooks :: IO [TestResult]
+testIncludeAndHooks = do
+  p <- getProcessID
+  let tmpDir  = "/tmp/kline-hooks-" <> show p
+      incDir  = tmpDir </> "inc"
+      hookDir = tmpDir </> "hooks.d"
+  createDirectoryIfMissing True incDir
+  createDirectoryIfMissing True hookDir
+
+  -- 1. `include` (top-level + inside splice + diamond include)
+  writeFile (incDir </> "common.kl") "env.set SHARED \"yes\"\n"
+  writeFile (incDir </> "splice-part.kl") "env.set FROM_SPLICE \"ok\"\n"
+  writeFile (incDir </> "main.kl") $ unlines
+    [ "entry a {"
+    , "  include \"common.kl\""
+    , "  let { FLAG = \"1\" }"
+    , "  splice $FLAG == \"1\" {"
+    , "    include \"splice-part.kl\""
+    , "  }"
+    , "  let { S = env.get SHARED; P = env.get FROM_SPLICE }"
+    , "  printf \"$S|$P\""
+    , "}"
+    , "entry b {"
+    , "  include \"common.kl\""
+    , "  let { S = env.get SHARED }"
+    , "  printf \"b:$S\""
+    , "}"
+    ]
+  rIncOk <- loadModuleFile (incDir </> "main.kl") >>= \case
+    Left d -> pure (Fail "include expansion + diamond" (T.unpack (formatDiag d)))
+    Right m ->
+      let outA = selectEntry (Just "a") m >>= \c -> Right (simStdout (snd (runSim defaultMockOS (lowerScript c))))
+          outB = selectEntry (Just "b") m >>= \c -> Right (simStdout (snd (runSim defaultMockOS (lowerScript c))))
+      in assertEq "include works in top-level, splice, and diamond entries"
+           (Right "yes|ok", Right "b:yes")
+           (outA, outB)
+
+  -- 2. `include` cycle detection
+  writeFile (incDir </> "cycA.kl") "include \"cycB.kl\"\nexit 0\n"
+  writeFile (incDir </> "cycB.kl") "include \"cycA.kl\"\nexit 0\n"
+  rIncCycle <- loadModuleFile (incDir </> "cycA.kl") >>= \case
+    Left d | T.isInfixOf "include cycle detected" (formatDiag d) ->
+      pure (Pass "include rejects cyclic file graphs")
+    other -> pure (Fail "include cycle" (show other))
+
+  -- 3. `include` phase enforcement (exec inside splice rejected!)
+  writeFile (incDir </> "bad-splice-frag.kl") "exec /bin/true\n"
+  writeFile (incDir </> "bad-splice-host.kl") "splice \"a\" == \"a\" { include \"bad-splice-frag.kl\" }\nexit 0\n"
+  rIncPhase <- loadModuleFile (incDir </> "bad-splice-host.kl") >>= \case
+    Left d | T.isInfixOf "terminal action" (formatDiag d) ->
+      pure (Pass "include preserves Open phase enforcement inside splice")
+    other -> pure (Fail "include phase check" (show other))
+
+  -- 4. Hook phase rejection (`env:build` hook containing `exec` MUST fail statically!)
+  let badEnvHook = tmpDir </> "bad-env-hook.kl"
+  writeFile badEnvHook $ unlines
+    [ "meta { stage = \"env:build\" }"
+    , "env.set CC clang"
+    , "exec /bin/true"
+    ]
+  rBadEnvHook <- loadHookFile badEnvHook >>= \case
+    Left d | T.isInfixOf "terminal action" (formatDiag d) ->
+      pure (Pass "loadHookFile statically rejects exec inside env:* prefix hook")
+    other -> pure (Fail "bad env hook" (show other))
+
+  let badModeHook = tmpDir </> "bad-mode-hook.kl"
+  writeFile badModeHook "meta { stage = \"env:build\", mode = \"closed\" }\nexit 0\n"
+  rBadMode <- loadHookFile badModeHook >>= \case
+    Left d | T.isInfixOf "must be an open prefix" (formatDiag d) ->
+      pure (Pass "loadHookFile rejects mode=\"closed\" on env:* stage")
+    other -> pure (Fail "bad hook mode" (show other))
+
+  -- 5. Full hooks.d directory: priority ordering, target globs, runStageWithHooks on Sim & Plan!
+  writeFile (hookDir </> "30-pre-b.kl") $ unlines
+    [ "meta { stage = \"pre:build\", priority = 30, targets = [\"foo-*\"] }"
+    , "echo pre-30"
+    ]
+  writeFile (hookDir </> "10-pre-a.kl") $ unlines
+    [ "meta { stage = \"pre:build\", priority = 10, packages = \"*\" }"
+    , "echo pre-10"
+    ]
+  writeFile (hookDir </> "90-other-pkg.kl") $ unlines
+    [ "meta { stage = \"pre:build\", priority = 5, targets = [\"bar-*\"] }"
+    , "echo should-not-run"
+    ]
+  writeFile (hookDir </> "20-env-cc.kl") $ unlines
+    [ "meta { stage = \"env:build\", priority = 20, targets = [\"foo-*\"] }"
+    , "env.set CC clang"
+    ]
+  writeFile (hookDir </> "40-post.kl") $ unlines
+    [ "meta { stage = \"post:build\", priority = 40 }"
+    , "let { S = env.get SANDBOX default=\"clean\" }"
+    , "echo \"post:$S\""
+    ]
+  writeFile (hookDir </> "10-finally-a.kl") $ unlines
+    [ "meta { stage = \"finally:build\", priority = 10 }"
+    , "echo finally-10"
+    ]
+  writeFile (hookDir </> "20-finally-b.kl") $ unlines
+    [ "meta { stage = \"finally:build\", priority = 20 }"
+    , "echo finally-20"
+    ]
+
+  -- Helper that records hook/stage calls via `echo` and verifies sandbox isolation
+  rHooksDir <- loadHookDir hookDir >>= \case
+    Left d -> pure (Fail "loadHookDir" (T.unpack (formatDiag d)))
+    Right hooks -> do
+      let selectedPre = map hookPriority (selectHooks "pre:build" "foo-app" hooks)
+          sandboxPrefix :: KlineOpen r => Prefix r
+          sandboxPrefix = envSet "SANDBOX" (lit "on")
+          stageBody :: KlineTerm r => Closed r
+          stageBody = closed $ do
+            cc <- envGetOr "CC" (lit "gcc")
+            sb <- envGetOr "SANDBOX" (lit "off")
+            exec (lit "echo") [ArgVal (concatVals [lit "stage:", cc, lit ":", sb])]
+          composed :: KlineTerm r => Closed r
+          composed = runStageWithHooks hooks "build" "foo-app" sandboxPrefix stageBody
+
+          -- Note: Sim forks children for guard/defer, and forkSim appends child stdout to parent!
+          (rcOk, osOk) = runSim defaultMockOS composed
+          expectedLines =
+            [ "pre-10"
+            , "pre-30"
+            , "stage:clang:on"
+            , "post:clean"
+            , "finally-10"
+            , "finally-20"
+            ]
+
+          -- Failing stage: post MUST NOT run, BOTH finally hooks MUST run in priority order!
+          failingStage :: KlineTerm r => Closed r
+          failingStage = closed $ do
+            guard (closed (exec (lit "echo") [ArgVal (lit "stage-fail")]))
+            exit 7
+          (rcFail, osFail) = runSim defaultMockOS (runStageWithHooks hooks "build" "foo-app" sandboxPrefix failingStage)
+          expectedFailLines =
+            [ "pre-10"
+            , "pre-30"
+            , "stage-fail"
+            , "finally-10"
+            , "finally-20"
+            ]
+
+          -- Failing pre-hook: stage & post MUST NOT run, BOTH finally hooks MUST run!
+          planTxt = renderPlan composed
+          planOk  = T.isInfixOf "defer {" planTxt
+                 && T.isInfixOf "env.set CC clang" planTxt
+                 && T.isInfixOf "env.set SANDBOX on" planTxt
+
+      assertEq "Kline.Hooks priority sorting, glob filtering, Sim execution, failure finally, and Plan"
+        ([10, 30], 0, expectedLines, 7, expectedFailLines, True)
+        (selectedPre, rcOk, T.lines (simStdout osOk), rcFail, T.lines (simStdout osFail), planOk)
+
+  -- 5b. Failing pre-hook aborts stage & post while still running finally hooks
+  let preFailDir = tmpDir </> "hooks-prefail.d"
+  createDirectoryIfMissing True preFailDir
+  writeFile (preFailDir </> "10-pre-abort.kl") "meta { stage = \"pre:build\", priority = 10 }\nrun echo pre-abort\nexit 42\n"
+  writeFile (preFailDir </> "20-post.kl") "meta { stage = \"post:build\", priority = 20 }\necho post-should-not-run\n"
+  writeFile (preFailDir </> "30-finally.kl") "meta { stage = \"finally:build\", priority = 30 }\necho finally-ran\n"
+  rPreFail <- loadHookDir preFailDir >>= \case
+    Left d -> pure (Fail "pre-hook abort load" (T.unpack (formatDiag d)))
+    Right hooks ->
+      let body = closed (exec (lit "echo") [ArgVal (lit "stage-should-not-run")])
+          (rc, os) = runSim defaultMockOS (runStageWithHooks hooks "build" "any" (pure ()) body)
+      in assertEq "failing pre-hook aborts stage & post but still executes finally"
+           (42, ["pre-abort", "finally-ran"])
+           (rc, T.lines (simStdout os))
+
+  -- 6. Missing hook directory returns Right []
+  rMissingDir <- loadHookDir (tmpDir </> "does-not-exist") >>= \case
+    Right [] -> pure (Pass "loadHookDir returns empty list for nonexistent directory")
+    other    -> pure (Fail "loadHookDir nonexistent" (show other))
+
+  removeDirectoryRecursive tmpDir
+  pure [rIncOk, rIncCycle, rIncPhase, rBadEnvHook, rBadMode, rHooksDir, rPreFail, rMissingDir]
+
+-- ---------------------------------------------------------------------------
+-- Main
+
+main :: IO ()
+main = do
+  results <- concat <$> sequence
+    [ testBranchVsSplice
+    , testGuardAndDefer
+    , testEachMultiShotAndPipe
+    , testFrontendHygieneAndSemantics
+    , testStaticErrors
+    , testMatchAndSpliceMatch
+    , testSliceASimAndTypestate
+    , testSliceBSimAndTypestate
+    , testPosixIntegration
+    , testPosixSliceA
+    , testPosixSliceB
+    , testMountsAndTypestate
+    , testMetaAndMultiEntry
+    , testIncludeAndHooks
+    ]
+  let failures = [ (n, m) | Fail n m <- results ]
+      passed   = length [ () | Pass _ <- results ]
+  mapM_ report results
+  putStrLn ("\n" <> show passed <> " passed, " <> show (length failures) <> " failed.")
+  when (not (null failures)) $ exitWith (ExitFailure 1)
+  where
+    report (Pass n)   = putStrLn ("  [PASS] " <> n)
+    report (Fail n m) = hPutStrLn stderr ("  [FAIL] " <> n <> "\n    " <> m)

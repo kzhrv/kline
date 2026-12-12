@@ -1,0 +1,567 @@
+-- | Pure, deterministic mock-OS backend for @kline@.
+--
+-- Simulates POSIX fork isolation (child mutations to @cwd@, @env@, @umask@,
+-- and @fds@ do not leak back to the parent, whereas 'splice' mutates the
+-- parent continuation directly) so continuation laws and scripts can be
+-- unit-tested in microseconds without touching real syscalls.
+module Kline.Backend.Sim
+  ( MockOS (..)
+  , SimMount (..)
+  , SimHandler
+  , Sim (..)
+  , defaultMockOS
+  , defaultHandlers
+  , runSim
+  ) where
+
+import Control.Monad.State.Strict (State, get, gets, modify', put, runState)
+import Data.List (sort)
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
+import Data.Maybe (catMaybes)
+import Data.Text (Text)
+import Data.Text qualified as T
+import Data.Word (Word64)
+import System.Posix.Types (Fd (..), FileMode)
+
+import Kline.Algebra
+import Kline.Backend.Posix (matchGlob)
+import Kline.Cont (Closed)
+import Kline.Types
+
+-- | Virtual command handler: takes argv (excluding prog name) and current
+-- 'MockOS', returning @(exitCode, stdoutText, updatedOS)@.
+type SimHandler = [Text] -> MockOS -> (Int, Text, MockOS)
+
+data SimMount
+  = SimTmpfs !Text !(Maybe Word64)
+  | SimBind !Text !Text !Bool -- ^ src, dst, readonly?
+  deriving (Eq, Show)
+
+data MockOS = MockOS
+  { simCwd         :: !Text
+  , simUmask       :: !FileMode
+  , simEnv         :: !(Map Text Text)
+  , simFds         :: !(Map Fd Text)
+  , simStdin       :: !Text
+  , simStdout      :: !Text
+  , simFiles       :: !(Map Text Text)
+  , simArgs        :: ![Text]
+  , simPid         :: !Int
+  , simNextPid     :: !Int
+  , simLog         :: ![Text]
+  , simChainPrefix :: ![Text]
+  , simNoNewPrivs  :: !Bool
+  , simSubreaper   :: !Bool
+  , simPdeathsig   :: !(Maybe Sig)
+  , simRlimits     :: !(Map RlimitKind Word64)
+  , simLandlock    :: ![[LandlockRule Text]]
+  , simLockedFds   :: !(Map Fd LockMode)
+  , simUidGid      :: !(Maybe (Text, Text))
+  , simKeptCaps    :: !(Maybe [Cap])
+  , simSeccomp     :: ![SeccompSpec Text]
+  , simNamespaces  :: ![NsKind]
+  , simHostname    :: !Text
+  , simMounts      :: ![SimMount]
+  , simCgroup      :: !(Maybe Text)
+  , simCgroupKills :: ![Text]
+  , simHandlers    :: !(Map Text SimHandler)
+  }
+
+defaultHandlers :: Map Text SimHandler
+defaultHandlers = Map.fromList
+  [ ("true",  \_ st -> (0, "", st))
+  , ("false", \_ st -> (1, "", st))
+  , ("echo",  \args st -> (0, T.intercalate " " args <> "\n", st))
+  , ("printf", \args st -> (0, T.concat args, st))
+  , ("cat",   \_ st -> (0, simStdin st, st))
+  , ("pwd",   \_ st -> (0, simCwd st <> "\n", st))
+  , ("env",   \_ st ->
+      let ls = [k <> "=" <> v | (k, v) <- Map.toAscList (simEnv st)]
+      in (0, T.unlines ls, st))
+  , ("test",  \args st -> case args of
+      [a, "=", b]  -> (if a == b then 0 else 1, "", st)
+      [a, "!=", b] -> (if a /= b then 0 else 1, "", st)
+      ["-n", a]    -> (if not (T.null a) then 0 else 1, "", st)
+      ["-z", a]    -> (if T.null a then 0 else 1, "", st)
+      ["-f", p]    -> (if Map.member p (simFiles st) then 0 else 1, "", st)
+      _            -> (2, "", st))
+  , ("grep",  \args st -> case args of
+      [pat] ->
+        let matched = filter (T.isInfixOf pat) (T.lines (simStdin st))
+        in (if null matched then 1 else 0, T.unlines matched, st)
+      _ -> (2, "", st))
+  ]
+
+defaultMockOS :: MockOS
+defaultMockOS = MockOS
+  { simCwd         = "/"
+  , simUmask       = 0o022
+  , simEnv         = Map.empty
+  , simFds         = Map.fromList [(Fd 0, "<stdin>"), (Fd 1, "<stdout>"), (Fd 2, "<stderr>")]
+  , simStdin       = ""
+  , simStdout      = ""
+  , simFiles       = Map.empty
+  , simArgs        = []
+  , simPid         = 100
+  , simNextPid     = 101
+  , simLog         = []
+  , simChainPrefix = []
+  , simNoNewPrivs  = False
+  , simSubreaper   = False
+  , simPdeathsig   = Nothing
+  , simRlimits     = Map.empty
+  , simLandlock    = []
+  , simLockedFds   = Map.empty
+  , simUidGid      = Nothing
+  , simKeptCaps    = Nothing
+  , simSeccomp     = []
+  , simNamespaces  = []
+  , simHostname    = "simhost"
+  , simMounts      = []
+  , simCgroup      = Nothing
+  , simCgroupKills = []
+  , simHandlers    = defaultHandlers
+  }
+
+newtype Sim = Sim { unSim :: State MockOS Int }
+
+runSim :: MockOS -> Closed Sim -> (Int, MockOS)
+runSim os (Sim st) = runState st os
+
+-- | Run a sub-computation in a POSIX-isolated child: cwd/env/umask/fds/stdin
+-- mutations stay local to the child, while virtual files, pid counter, trace
+-- log, and (optionally) stdout propagate back.
+forkSim :: Bool -> Sim -> State MockOS (Int, Text)
+forkSim captureOut (Sim child) = do
+  parent <- get
+  let childPid = simNextPid parent
+      childInit = parent
+        { simPid         = childPid
+        , simNextPid     = childPid + 1
+        , simStdout      = ""
+        , simChainPrefix = []
+        }
+      (code, childEnd) = runState child childInit
+      parent' = parent
+        { simNextPid     = simNextPid childEnd
+        , simFiles       = simFiles childEnd
+        , simLog         = simLog childEnd
+        , simCgroupKills = simCgroupKills childEnd
+        , simStdout      = if captureOut then simStdout parent else simStdout parent <> simStdout childEnd
+        }
+  put parent'
+  pure (code, simStdout childEnd)
+
+evalCondSim :: Cond Sim (Val Sim) -> State MockOS Bool
+evalCondSim (CondBlock sub) = do
+  (code, _) <- forkSim False sub
+  pure (code == 0)
+evalCondSim (CondEq (SimVal a) (SimVal b))  = pure (a == b)
+evalCondSim (CondNeq (SimVal a) (SimVal b)) = pure (a /= b)
+evalCondSim (CondNot c)   = not <$> evalCondSim c
+
+expandArgsSim :: [Arg (Val Sim) (ListVal Sim)] -> [Text]
+expandArgsSim = concatMap \case
+  ArgVal (SimVal v)      -> [v]
+  ArgSplice (SimList vs) -> vs
+
+chompOne :: Text -> Text
+chompOne t = maybe t id (T.stripSuffix "\n" t)
+
+pickArm :: Eq k => k -> [([k], a)] -> a -> a
+pickArm _      []                  def = def
+pickArm target ((ks, body) : rest) def
+  | target `elem` ks = body
+  | otherwise        = pickArm target rest def
+
+parseEnvLines :: Text -> [(Text, Text)]
+parseEnvLines = catMaybes . map parseLine . T.lines
+  where
+    parseLine raw =
+      let line = T.strip raw
+      in if T.null line || T.isPrefixOf "#" line
+           then Nothing
+           else case T.breakOn "=" line of
+             (k, rest)
+               | T.null rest -> Nothing
+               | otherwise   -> Just (T.strip k, T.strip (T.drop 1 rest))
+
+landlockAllowsPath :: OpenMode -> Text -> [[LandlockRule Text]] -> Bool
+landlockAllowsPath mode path = all layerAllows
+  where
+    needsWrite = case mode of
+      OpenRead -> False
+      _        -> True
+    layerAllows rules =
+      let fsRules = [(acc, p) | LLPath acc p <- rules]
+      in null fsRules || any matches fsRules
+    matches (acc, root) =
+      let under = path == root || T.isPrefixOf (ensureSlash root) path
+          okAcc = not needsWrite || acc `elem` [LLReadWrite, LLReadWriteExec]
+      in under && okAcc
+
+ensureSlash :: Text -> Text
+ensureSlash r = if T.isSuffixOf "/" r then r else r <> "/"
+
+instance KlineOpen Sim where
+  newtype Val Sim     = SimVal { unSimVal :: Text }
+  newtype ListVal Sim = SimList { unSimList :: [Text] }
+
+  kLit           = SimVal
+  kConcat vs     = SimVal (T.concat (map unSimVal vs))
+  kLitList vs    = SimList (map unSimVal vs)
+  kConcatList ls = SimList (concatMap unSimList ls)
+
+  kCd (SimVal dir) (Sim k) = Sim $ do
+    modify' (\s -> s { simCwd = dir })
+    k
+
+  kUmask mode (Sim k) = Sim $ do
+    modify' (\s -> s { simUmask = mode })
+    k
+
+  kEnvSet name (SimVal val) (Sim k) = Sim $ do
+    modify' (\s -> s { simEnv = Map.insert name val (simEnv s) })
+    k
+
+  kEnvUnset name (Sim k) = Sim $ do
+    modify' (\s -> s { simEnv = Map.delete name (simEnv s) })
+    k
+
+  kEnvClear keep (Sim k) = Sim $ do
+    modify' (\s -> s { simEnv = Map.filterWithKey (\n _ -> n `elem` keep) (simEnv s) })
+    k
+
+  kEnvLoad (SimVal path) optional (Sim k) = Sim $ do
+    mf <- gets (Map.lookup path . simFiles)
+    case mf of
+      Nothing
+        | optional  -> k
+        | otherwise -> pure 111
+      Just txt -> do
+        let pairs = parseEnvLines txt
+        modify' (\s -> s { simEnv = foldr (uncurry Map.insert) (simEnv s) pairs })
+        k
+
+  kFdOpen fd mode _opts (SimVal path) (Sim k) = Sim $ do
+    ll <- gets simLandlock
+    ms <- gets simMounts
+    let roBlocked = case mode of
+          OpenRead -> False
+          _        -> any (\case SimBind _ dst True -> path == dst || T.isPrefixOf (ensureSlash dst) path; _ -> False) ms
+    if roBlocked || not (landlockAllowsPath mode path ll)
+      then pure 111
+      else case mode of
+        OpenRead -> do
+          mf <- gets (Map.lookup path . simFiles)
+          case mf of
+            Nothing  -> pure 111
+            Just txt -> do
+              modify' $ \s -> s
+                { simFds   = Map.insert fd path (simFds s)
+                , simStdin = if fd == Fd 0 then txt else simStdin s
+                }
+              k
+        _ -> do
+          modify' (\s -> s { simFds = Map.insert fd path (simFds s) })
+          k
+
+  kFdCopy dst src (Sim k) = Sim $ do
+    mfd <- gets (Map.lookup src . simFds)
+    case mfd of
+      Nothing -> pure 111
+      Just t  -> do
+        modify' (\s -> s { simFds = Map.insert dst t (simFds s) })
+        k
+
+  kFdMove dst src (Sim k) = Sim $ do
+    mfd <- gets (Map.lookup src . simFds)
+    case mfd of
+      Nothing -> pure 111
+      Just t  -> do
+        modify' (\s -> s { simFds = Map.insert dst t (Map.delete src (simFds s)) })
+        k
+
+  kFdSwap a b (Sim k) = Sim $ do
+    ma <- gets (Map.lookup a . simFds)
+    mb <- gets (Map.lookup b . simFds)
+    case (ma, mb) of
+      (Just ta, Just tb) -> do
+        modify' (\s -> s { simFds = Map.insert a tb (Map.insert b ta (simFds s)) })
+        k
+      _ -> pure 111
+
+  kFdClose fd (Sim k) = Sim $ do
+    modify' (\s -> s { simFds = Map.delete fd (simFds s) })
+    k
+
+  kFdCloseFrom fd (Sim k) = Sim $ do
+    modify' (\s -> s { simFds = Map.filterWithKey (\n _ -> n < fd) (simFds s) })
+    k
+
+  kFdHeredoc fd (SimVal txt) (Sim k) = Sim $ do
+    modify' $ \s -> s
+      { simFds   = Map.insert fd "<memfd:sealed>" (simFds s)
+      , simStdin = if fd == Fd 0 then txt else simStdin s
+      }
+    k
+
+  kFdLock fd mode _nb (Sim k) = Sim $ do
+    modify' (\s -> s { simLockedFds = Map.insert fd mode (simLockedFds s) })
+    k
+
+  kFdListenTcp fd (SimVal host) port _backlog (Sim k) = Sim $ do
+    let label = "tcp://" <> host <> ":" <> T.pack (show port)
+    modify' (\s -> s { simFds = Map.insert fd label (simFds s) })
+    k
+
+  kFdListenUnix fd (SimVal path) _backlog (Sim k) = Sim $ do
+    modify' (\s -> s { simFds = Map.insert fd ("unix://" <> path) (simFds s) })
+    k
+
+  kNoNewPrivs (Sim k) = Sim $ do
+    modify' (\s -> s { simNoNewPrivs = True })
+    k
+
+  kLandlock rules (Sim k) = Sim $ do
+    nnp <- gets simNoNewPrivs
+    if not nnp
+      then pure 111
+      else do
+        let resolved = map (fmap unSimVal) rules
+        modify' (\s -> s { simLandlock = simLandlock s ++ [resolved] })
+        k
+
+  kRlimit lims (Sim k) = Sim $ do
+    modify' (\s -> s { simRlimits = foldr (uncurry Map.insert) (simRlimits s) lims })
+    k
+
+  kUidGid (SimVal u) (SimVal g) (Sim k) = Sim $ do
+    modify' (\s -> s { simUidGid = Just (u, g) })
+    k
+
+  kCapDrop keep (Sim k) = Sim $ do
+    modify' (\s -> s { simKeptCaps = Just keep })
+    k
+
+  kSeccomp spec (Sim k) = Sim $ do
+    nnp <- gets simNoNewPrivs
+    if not nnp
+      then pure 111
+      else do
+        modify' (\s -> s { simSeccomp = simSeccomp s ++ [fmap unSimVal spec] })
+        k
+
+  kUnshare nss _mapRoot (Sim k) = Sim $ do
+    modify' (\s -> s { simNamespaces = simNamespaces s ++ nss })
+    k
+
+  kHostname (SimVal h) (Sim k) = Sim $ do
+    modify' (\s -> s { simHostname = h })
+    k
+
+  kMountTmpfs (SimVal target) msz (Sim k) = Sim $ do
+    let pfx = ensureSlash target
+    modify' $ \s -> s
+      { simMounts = simMounts s ++ [SimTmpfs target msz]
+      , simFiles  = Map.filterWithKey (\p _ -> p /= target && not (T.isPrefixOf pfx p)) (simFiles s)
+      }
+    k
+
+  kMountBind (SimVal src) (SimVal dst) ro (Sim k) = Sim $ do
+    let srcPfx = ensureSlash src
+        dstPfx = ensureSlash dst
+    modify' $ \s ->
+      let mapped = Map.fromList
+            [ (dstPfx <> T.drop (T.length srcPfx) p, content)
+            | (p, content) <- Map.toList (simFiles s)
+            , T.isPrefixOf srcPfx p
+            ]
+      in s
+        { simMounts = simMounts s ++ [SimBind src dst ro]
+        , simFiles  = Map.union mapped (simFiles s)
+        }
+    k
+
+  kPdeathsig sig (Sim k) = Sim $ do
+    modify' (\s -> s { simPdeathsig = Just sig })
+    k
+
+  kSubreaper (Sim k) = Sim $ do
+    modify' (\s -> s { simSubreaper = True })
+    k
+
+  kCgroupEnter (SimVal dir) (Sim k) = Sim $ do
+    modify' (\s -> s { simCgroup = Just dir })
+    k
+
+  kCgroupKill (SimVal dir) (Sim k) = Sim $ do
+    modify' (\s -> s { simCgroupKills = simCgroupKills s ++ [dir] })
+    k
+
+  kEnvGet name mdef doTake k = Sim $ do
+    mv <- gets (Map.lookup name . simEnv)
+    if doTake
+      then modify' (\s -> s { simEnv = Map.delete name (simEnv s) })
+      else pure ()
+    case mv of
+      Just v  -> unSim (k (SimVal v))
+      Nothing -> case mdef of
+        Just d  -> unSim (k d)
+        Nothing -> pure 100
+
+  kCapture sub opts k = Sim $ do
+    (code, out) <- forkSim True sub
+    if code /= 0 && not (capAllowFail opts)
+      then pure code
+      else
+        let val = if capChomp opts then chompOne out else out
+        in unSim (k (SimVal val))
+
+  kReadStdin chomp k = Sim $ do
+    raw <- gets simStdin
+    unSim (k (SimVal (if chomp then chompOne raw else raw)))
+
+  kGlob (SimVal pat) allowEmpty k = Sim $ do
+    files <- gets (Map.keys . simFiles)
+    let matches = sort (filter (matchGlob (T.unpack pat) . T.unpack) files)
+    if null matches && not allowEmpty
+      then pure 100
+      else unSim (k (SimList matches))
+
+  kSplit (SimVal delim) (SimVal val) k = Sim $
+    let parts
+          | T.null val   = []
+          | T.null delim = map T.singleton (T.unpack val)
+          | otherwise    = T.splitOn delim val
+    in unSim (k (SimList parts))
+
+  kCwd k  = Sim (gets simCwd >>= unSim . k . SimVal)
+  kPid k  = Sim (gets (T.pack . show . simPid) >>= unSim . k . SimVal)
+  kArgs k = Sim (gets simArgs >>= unSim . k . SimList)
+
+  kGuard negated sub (Sim k) = Sim $ do
+    (code, _) <- forkSim False sub
+    let ok = if negated then code /= 0 else code == 0
+    if ok then k else pure (if negated then 1 else code)
+
+  kTry sub k = Sim $ do
+    (code, _) <- forkSim False sub
+    unSim (k (SimVal (T.pack (show code))))
+
+  kBranch cond thn els k = Sim $ do
+    b <- evalCondSim cond
+    (code, _) <- forkSim False (if b then thn else els)
+    unSim (k (SimVal (T.pack (show code))))
+
+  kSplice cond thn els k = Sim $ do
+    b <- evalCondSim cond
+    unSim ((if b then thn else els) k)
+
+  kMatch (SimVal scrut) arms def k = Sim $ do
+    let chosen = pickArm scrut [(map unSimVal ps, b) | (ps, b) <- arms] def
+    (code, _) <- forkSim False chosen
+    unSim (k (SimVal (T.pack (show code))))
+
+  kSpliceMatch (SimVal scrut) arms def k = Sim $
+    let chosen = pickArm scrut [(map unSimVal ps, f) | (ps, f) <- arms] def
+    in unSim (chosen k)
+
+  kPipe producer k = Sim $ do
+    (_, prodOut) <- forkSim True producer
+    pidNum <- gets simNextPid
+    modify' (\s -> s { simStdin = prodOut })
+    unSim (k (SimVal (T.pack (show (pidNum - 1)))))
+
+  kSpawn sub k = Sim $ do
+    pidNum <- gets simNextPid
+    _ <- forkSim False sub
+    unSim (k (SimVal (T.pack (show pidNum))))
+
+  kWait _pid k = Sim (unSim (k (SimVal "0")))
+
+  kEach _mJobs (SimList xs) k = Sim (go xs)
+    where
+      go [] = pure 0
+      go (v : vs) = do
+        (code, _) <- forkSim False (k (SimVal v))
+        if code /= 0 then pure code else go vs
+
+  kEachLine (SimVal delim) k = Sim $ do
+    raw <- gets simStdin
+    let trimmed = maybe raw id (T.stripSuffix delim raw)
+        items
+          | T.null raw   = []
+          | T.null delim = [raw]
+          | otherwise    = T.splitOn delim trimmed
+    go items
+    where
+      go [] = pure 0
+      go (v : vs) = do
+        (code, _) <- forkSim False (k (SimVal v))
+        if code /= 0 then pure code else go vs
+
+  kDefer cleanup k = Sim $ do
+    (code, _)  <- forkSim False k
+    (ccode, _) <- forkSim False cleanup
+    pure (if code /= 0 then code else ccode)
+
+  kTimeout _ms _sig sub (Sim k) = Sim $ do
+    (code, _) <- forkSim False sub
+    if code == 0 then k else pure code
+
+  kTryExec sub k = Sim $ do
+    st0 <- get
+    code <- unSim sub
+    if code == 127
+      then put st0 >> unSim k
+      else pure code
+
+  kChain (SimVal prog) args (Sim k) = Sim $ do
+    let added = prog : expandArgsSim args
+    modify' (\s -> s { simChainPrefix = simChainPrefix s ++ added })
+    k
+
+instance KlineTerm Sim where
+  kExec (SimVal prog) args = Sim $ do
+    st <- get
+    let full = simChainPrefix st ++ (prog : expandArgsSim args)
+    case full of
+      [] -> pure 0
+      (p : rest) -> do
+        let traceEntry = T.unwords (p : rest)
+        case Map.lookup p (simHandlers st) of
+          Nothing -> pure 127
+          Just handler -> do
+            let (code, out, st1) = handler rest st { simLog = simLog st ++ [traceEntry] }
+            case Map.lookup (Fd 1) (simFds st1) of
+              Just target | target /= "<stdout>" ->
+                put st1 { simFiles = Map.insertWith (flip (<>)) target out (simFiles st1) }
+              _ ->
+                put st1 { simStdout = simStdout st1 <> out }
+            pure code
+
+  kExit code = Sim (pure code)
+
+  kOrElse a b = Sim $ do
+    (code, _) <- forkSim False a
+    if code == 0 then pure 0 else unSim b
+
+  kBranchTail cond thn els = Sim $ do
+    b <- evalCondSim cond
+    unSim (if b then thn else els)
+
+  kMatchTail (SimVal scrut) arms def = Sim $
+    let chosen = pickArm scrut [(map unSimVal ps, b) | (ps, b) <- arms] def
+    in unSim chosen
+
+  kRepeatWhile okCodes sub = Sim go
+    where
+      go = do
+        (code, _) <- forkSim False sub
+        if code `elem` okCodes then go else pure code
+
+  kTimeoutTail _ms _sig sub = Sim $ do
+    (code, _) <- forkSim False sub
+    pure code

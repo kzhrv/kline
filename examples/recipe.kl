@@ -1,0 +1,78 @@
+# Multi-entrypoint recipe showcasing static `meta { ... }`, shared `def`
+# thunks, `meta.get`/`meta.list`, and rootless `ns.tmpfs` + `ns.bind_ro`.
+#
+# Try:
+#   kline meta examples/recipe.kl
+#   kline meta --kv examples/recipe.kl
+#   kline entries examples/recipe.kl
+#   kline plan --entry=build examples/recipe.kl
+#   kline run --entry=build examples/recipe.kl
+#   kline run --entry=test examples/recipe.kl
+
+meta {
+  name    = "demo-pkg"
+  version = "1.2.0"
+  release = 1
+  license = ["Apache-2.0"]
+  tags    = ["sandbox", "rootless", "recipe"]
+  sandbox = {
+    network = false
+    tmpfs_mib = 16
+  }
+}
+
+def harden {
+  sec.cap_drop all
+  sec.rlimit nofile=256 core=0 cpu=10s
+  sec.no_new_privs
+  sec.seccomp profile=hardened
+}
+
+entry build {
+  let {
+    NAME = meta.get name
+    VER  = meta.get version
+    SRC  = capture { mktemp -d }
+    WORK = capture { mktemp -d }
+  }
+
+  # Cleanup runs in the host namespace after the isolated build child exits.
+  defer { rm -rf $SRC $WORK }
+
+  # Prepare a sample source tree on the host.
+  run /bin/sh -c 'printf "%s-%s\n" "$1" "$2" > "$3/source.txt"' _ $NAME $VER $SRC
+
+  # Enter a rootless user + net + mount + uts namespace:
+  # - Mount an ephemeral tmpfs scratch dir at $WORK
+  # - Bind-mount $SRC read-only at $WORK/src
+  ns.unshare user net mount uts
+  ns.hostname "kline-builder"
+  ns.tmpfs $WORK size=16MiB
+  run mkdir -p "$WORK/src"
+  ns.bind_ro $SRC "$WORK/src"
+  harden
+
+  # Verify the source is readable, writes to $WORK/src fail (EROFS), and
+  # writes inside the tmpfs build dir succeed.
+  let { SRC_CONTENT = capture { cat "$WORK/src/source.txt" } }
+  guard ! { fd.redir 2 > /dev/null; /bin/sh -c 'echo tamper > "$1/source.txt"' _ "$WORK/src" }
+  run /bin/sh -c 'printf "built:%s\n" "$1" > "$2/artifact.txt"' _ $SRC_CONTENT $WORK
+  cat "$WORK/artifact.txt"
+}
+
+entry test {
+  let {
+    NAME = meta.get name
+    VER  = meta.get version
+    TAGS = meta.list tags
+  }
+  echo "testing $NAME $VER with tags:" @TAGS
+}
+
+entry default {
+  let {
+    NAME = meta.get name
+    VER  = meta.get version
+  }
+  echo "recipe $NAME $VER (run with --entry=build or --entry=test)"
+}

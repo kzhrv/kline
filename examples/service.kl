@@ -1,0 +1,43 @@
+#!/usr/bin/env kline
+# Service-wrapper style kline script demonstrating def thunks, env.take,
+# splice (safe K->K conditional), memfd heredoc, defer, and terminal exec.
+
+def detect-host {
+  or {
+    fd.redir 2 > /dev/null
+    hostname -f
+  } {
+    echo "localhost"
+  }
+}
+
+let {
+  MODE   = env.get APP_MODE default="dev"
+  PORT   = env.get APP_PORT default="8080"
+  SECRET = env.take API_SECRET default="dev-secret"
+  HOST   = capture { detect-host }
+}
+
+fs.umask 0027
+env.clear keep=[PATH, HOME]
+env.set APP_HOST $HOST
+env.set APP_PORT $PORT
+
+splice $MODE == "prod" {
+  env.set LOG_LEVEL "warn"
+} else {
+  env.set LOG_LEVEL "debug"
+}
+
+fd.heredoc 0 """
+host=$HOST
+port=$PORT
+secret=$SECRET
+"""
+
+defer {
+  echo "--- wrapper cleanup complete ---"
+}
+
+run env
+cat

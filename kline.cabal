@@ -1,0 +1,99 @@
+cabal-version:      3.4
+name:               kline
+version:            0.1.0.0
+synopsis:           Continuation-passing process orchestration shell inspired by execline
+description:
+  kline models process-setup scripting directly as the delimited continuation
+  monad (Cont r) over a tagless-final backend algebra, with phase-indexed
+  open (K -> K) vs closed (K) continuations, in-process syscall fusion that
+  vanishes on execve(), a pure mock-OS simulator, a static plan inspector,
+  and a statically checked .kl surface language.
+license:            Apache-2.0
+license-file:       LICENSE
+copyright:          Copyright (c) 2026 Svilen Kozhuharov
+author:             Svilen Kozhuharov
+maintainer:         s@kzhrv.com
+category:           System, Shell
+homepage:           https://github.com/kzhrv/kline
+bug-reports:        https://github.com/kzhrv/kline/issues
+build-type:         Simple
+extra-doc-files:
+  README.md
+  PRIMER.md
+extra-source-files:
+  examples/*.kl
+  KBUILD.kl
+
+source-repository head
+  type:     git
+  location: https://github.com/kzhrv/kline.git
+
+common warnings
+  ghc-options:        -Wall -Wcompat -Widentities -Wincomplete-record-updates -Wincomplete-uni-patterns -Wpartial-fields -Wredundant-constraints
+  default-language:   GHC2024
+  default-extensions:
+    BlockArguments
+    OverloadedStrings
+    TypeFamilies
+
+library
+  import:           warnings
+  hs-source-dirs:   src
+  if os(linux)
+    c-sources:      cbits/kline_linux.c
+    cc-options:     -Wall -Wextra
+  exposed-modules:
+    Kline
+    Kline.Cont
+    Kline.Types
+    Kline.Algebra
+    Kline.Backend.Posix
+    Kline.Backend.Sim
+    Kline.Backend.Plan
+    Kline.Frontend.Span
+    Kline.Frontend.Meta
+    Kline.Frontend.AST
+    Kline.Frontend.Lexer
+    Kline.Frontend.Parser
+    Kline.Frontend.Check
+    Kline.Frontend.Lower
+    Kline.Hooks
+  build-depends:
+    , base        >= 4.19 && < 5
+    , bytestring  >= 0.11 && < 0.13
+    , containers  >= 0.6  && < 0.8
+    , directory   >= 1.3  && < 1.4
+    , filepath    >= 1.4  && < 1.6
+    , mtl         >= 2.3  && < 2.4
+    , text        >= 2.0  && < 2.2
+    , unix        >= 2.8  && < 2.9
+
+executable kline
+  import:           warnings
+  hs-source-dirs:   app
+  main-is:          Main.hs
+  -- Single-threaded RTS with timer thread disabled (-V0) so forkProcess and
+  -- unshare(CLONE_NEWUSER) run cleanly in a single OS thread with PID stability.
+  ghc-options:      -rtsopts -with-rtsopts=-V0
+  build-depends:
+    , base
+    , containers
+    , kline
+    , text
+    , unix
+
+test-suite kline-test
+  import:           warnings
+  type:             exitcode-stdio-1.0
+  hs-source-dirs:   test
+  main-is:          Main.hs
+  ghc-options:      -rtsopts -with-rtsopts=-V0
+  build-depends:
+    , base
+    , containers
+    , directory
+    , filepath
+    , kline
+    , mtl
+    , text
+    , unix

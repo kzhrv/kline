@@ -1,0 +1,859 @@
+{-# LANGUAGE ForeignFunctionInterface #-}
+
+-- | Real POSIX execution backend for @kline@.
+--
+-- All open @K -> K@ state combinators ('cd', 'envSet', 'fdOpen', 'splice',
+-- etc.) fuse in-process via @unix@ syscalls. On terminal 'exec', @executeFile@
+-- (@execve(2)@) replaces the process image so the Haskell runtime vanishes
+-- completely with zero resident overhead.
+module Kline.Backend.Posix
+  ( Posix (..)
+  , PosixCtx (..)
+  , runPosix
+  , matchGlob
+  ) where
+
+import Control.Exception (Exception, IOException, SomeException, catch, throwIO, try)
+import Control.Monad (forM_, void, when)
+import Data.Bits ((.|.))
+import Data.ByteString qualified as BS
+import Data.ByteString.Unsafe (unsafeUseAsCStringLen)
+import Data.List (sort)
+import Data.Maybe (catMaybes)
+import Data.Set qualified as Set
+import Data.Text (Text)
+import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
+import Data.Word (Word16, Word32, Word64)
+import Foreign.C.Error (eINVAL, errnoToIOError, getErrno)
+import Foreign.C.String (CString, withCString)
+import Foreign.C.Types (CInt (..), CSize (..), CUInt (..))
+import Foreign.Marshal.Alloc (alloca)
+import Foreign.Marshal.Array (withArray)
+import Foreign.Marshal.Utils (withMany)
+import Foreign.Ptr (Ptr)
+import Foreign.Storable (peek)
+import System.Directory (doesDirectoryExist, listDirectory)
+import System.Exit (ExitCode (..))
+import System.FilePath (splitDirectories, (</>))
+import System.IO (hClose, hFlush, hPutStrLn, stderr, stdout)
+import System.IO.Error (isDoesNotExistError)
+import System.Posix.Directory (changeWorkingDirectory, getWorkingDirectory)
+import System.Posix.Env (clearEnv, getEnv, setEnv, unsetEnv)
+import System.Posix.Files (setFileCreationMask)
+import System.Posix.IO
+  ( OpenFileFlags (..)
+  , OpenMode (..)
+  , closeFd
+  , createPipe
+  , defaultFileFlags
+  , dup
+  , dupTo
+  , fdToHandle
+  , openFd
+  , setFdOption
+  , stdInput
+  , stdOutput
+  , FdOption (NonBlockingRead)
+  )
+import System.Posix.Process
+  ( ProcessStatus (..)
+  , executeFile
+  , exitImmediately
+  , forkProcess
+  , getAnyProcessStatus
+  , getProcessID
+  , getProcessStatus
+  )
+import System.Posix.Types (CPid (..), Fd (..), ProcessID)
+import System.Posix.User (getGroupEntryForName, getUserEntryForName, groupID, userID)
+
+import Kline.Algebra
+import Kline.Cont (Closed)
+import Kline.Types qualified as KT
+
+-- ---------------------------------------------------------------------------
+-- Linux FFI helpers with portable fallbacks
+
+foreign import ccall unsafe "close_range"
+  c_close_range :: CUInt -> CUInt -> CUInt -> IO CInt
+
+foreign import ccall unsafe "kline_no_new_privs"
+  c_no_new_privs :: IO CInt
+
+foreign import ccall unsafe "kline_set_subreaper"
+  c_set_subreaper :: IO CInt
+
+foreign import ccall unsafe "kline_set_pdeathsig"
+  c_set_pdeathsig :: CInt -> CPid -> IO CInt
+
+foreign import ccall unsafe "kline_sealed_memfd"
+  c_sealed_memfd :: CString -> CSize -> IO CInt
+
+foreign import ccall unsafe "kline_flock"
+  c_flock :: CInt -> CInt -> CInt -> IO CInt
+
+foreign import ccall unsafe "kline_setrlimit"
+  c_setrlimit :: CInt -> Word64 -> IO CInt
+
+foreign import ccall unsafe "kline_landlock_apply"
+  c_landlock_apply
+    :: CInt
+    -> Ptr CString -> Ptr CInt -> CInt
+    -> CInt
+    -> Ptr Word16 -> Ptr CInt -> CInt
+    -> Word32
+    -> IO CInt
+
+foreign import ccall safe "kline_wait_pid_timeout"
+  c_wait_pid_timeout :: CPid -> CInt -> CInt -> Ptr CInt -> IO CInt
+
+foreign import ccall unsafe "kline_uidgid"
+  c_uidgid :: Word32 -> Word32 -> IO CInt
+
+foreign import ccall unsafe "kline_cap_drop"
+  c_cap_drop :: Ptr CInt -> CInt -> IO CInt
+
+foreign import ccall unsafe "kline_listen_tcp"
+  c_listen_tcp :: CString -> Word16 -> CInt -> IO CInt
+
+foreign import ccall unsafe "kline_listen_unix"
+  c_listen_unix :: CString -> CInt -> IO CInt
+
+foreign import ccall unsafe "kline_unshare"
+  c_unshare :: Word32 -> CInt -> IO CInt
+
+foreign import ccall unsafe "kline_sethostname"
+  c_sethostname :: CString -> IO CInt
+
+foreign import ccall unsafe "kline_mount_tmpfs"
+  c_mount_tmpfs :: CString -> Word64 -> IO CInt
+
+foreign import ccall unsafe "kline_mount_bind"
+  c_mount_bind :: CString -> CString -> CInt -> IO CInt
+
+foreign import ccall unsafe "kline_seccomp_profile"
+  c_seccomp_profile :: CInt -> IO CInt
+
+foreign import ccall unsafe "kline_seccomp_file"
+  c_seccomp_file :: CString -> IO CInt
+
+foreign import ccall unsafe "kline_cgroup_enter"
+  c_cgroup_enter :: CString -> IO CInt
+
+foreign import ccall unsafe "kline_cgroup_kill"
+  c_cgroup_kill :: CString -> IO CInt
+
+-- ---------------------------------------------------------------------------
+-- Context & Error handling
+
+data PosixCtx = PosixCtx
+  { posixArgs         :: ![Text]
+  , posixChainPrefix  :: ![String]
+  , posixExpectedPpid :: !(Maybe ProcessID)
+  }
+  deriving (Eq, Show)
+
+data ExecFailure = ExecFailure !FilePath !IOException
+  deriving (Show)
+
+instance Exception ExecFailure
+
+-- | Answer type for live POSIX execution.
+newtype Posix = Posix { unPosix :: PosixCtx -> IO Int }
+
+-- | Execute a closed @kline@ program with the given script positional args.
+runPosix :: [Text] -> Closed Posix -> IO Int
+runPosix args (Posix action) =
+  (action (PosixCtx { posixArgs = args, posixChainPrefix = [], posixExpectedPpid = Nothing })
+    `catch` \(ExecFailure prog err) -> do
+      hPutStrLn stderr ("kline: exec " <> prog <> ": " <> show err)
+      pure (if isDoesNotExistError err then 127 else 126))
+    `catch` \(ioErr :: IOException) -> do
+      hPutStrLn stderr ("kline: " <> show ioErr)
+      pure 111
+
+-- ---------------------------------------------------------------------------
+-- Process / FD helpers
+
+flushStd :: IO ()
+flushStd = do
+  ignoreIO (hFlush stdout)
+  ignoreIO (hFlush stderr)
+
+ignoreIO :: IO a -> IO ()
+ignoreIO m = void (try @IOException m)
+
+exitStatusToInt :: ProcessStatus -> Int
+exitStatusToInt (Exited ExitSuccess)      = 0
+exitStatusToInt (Exited (ExitFailure c))  = KT.normalizeChildExit c
+exitStatusToInt (Terminated sig _)        = KT.exitCodeFromSignal (fromIntegral sig)
+exitStatusToInt (Stopped sig)             = KT.exitCodeFromSignal (fromIntegral sig)
+
+exitIntImmediately :: Int -> IO a
+exitIntImmediately 0 = exitImmediately ExitSuccess
+exitIntImmediately c = exitImmediately (ExitFailure c)
+
+spawnChild :: Posix -> PosixCtx -> IO ProcessID
+spawnChild (Posix sub) ctx = do
+  flushStd
+  parentPid <- getProcessID
+  forkProcess $ do
+    code <-
+      ((sub ctx { posixChainPrefix = [], posixExpectedPpid = Just parentPid })
+        `catch` \(ExecFailure prog err) -> do
+          hPutStrLn stderr ("kline: exec " <> prog <> ": " <> show err)
+          pure (if isDoesNotExistError err then 127 else 126))
+        `catch` \(someErr :: SomeException) -> do
+          hPutStrLn stderr ("kline: " <> show someErr)
+          pure 111
+    flushStd
+    exitIntImmediately code
+
+waitForPid :: ProcessID -> IO Int
+waitForPid p = do
+  mstat <- getProcessStatus True False p
+  pure $ case mstat of
+    Just st -> exitStatusToInt st
+    Nothing -> 111
+
+evalCond :: KT.Cond Posix (Val Posix) -> PosixCtx -> IO Bool
+evalCond (KT.CondBlock sub) ctx = do
+  p <- spawnChild sub ctx
+  code <- waitForPid p
+  pure (code == 0)
+evalCond (KT.CondEq (PosixVal a) (PosixVal b)) _  = pure (a == b)
+evalCond (KT.CondNeq (PosixVal a) (PosixVal b)) _ = pure (a /= b)
+evalCond (KT.CondNot c) ctx = not <$> evalCond c ctx
+
+expandArgs :: [KT.Arg (Val Posix) (ListVal Posix)] -> [String]
+expandArgs = concatMap \case
+  KT.ArgVal (PosixVal v)      -> [T.unpack v]
+  KT.ArgSplice (PosixList vs) -> map T.unpack vs
+
+chompOne :: Text -> Text
+chompOne t = maybe t id (T.stripSuffix "\n" t)
+
+pickArm :: Eq k => k -> [([k], a)] -> a -> a
+pickArm _      []                 def = def
+pickArm target ((ks, body) : rest) def
+  | target `elem` ks = body
+  | otherwise        = pickArm target rest def
+
+moveFd :: Fd -> Fd -> IO ()
+moveFd dst src = when (dst /= src) $ do
+  void (dupTo src dst)
+  closeFd src
+
+readAllFd :: Fd -> IO BS.ByteString
+readAllFd fd = do
+  h <- fdToHandle fd
+  bs <- BS.hGetContents h
+  hClose h
+  pure bs
+
+openFdWith :: KT.OpenMode -> KT.OpenOpts -> FilePath -> IO Fd
+openFdWith mode opts path = do
+  let (unixMode, flags) = case mode of
+        KT.OpenRead   -> (ReadOnly,  defaultFileFlags { nonBlock = KT.openNonBlock opts })
+        KT.OpenWrite  -> (WriteOnly, defaultFileFlags { creat = Just 0o666, trunc = True, nonBlock = KT.openNonBlock opts })
+        KT.OpenAppend -> (WriteOnly, defaultFileFlags { creat = Just 0o666, append = True, nonBlock = KT.openNonBlock opts })
+        KT.OpenRW     -> (ReadWrite, defaultFileFlags { creat = Just 0o666, nonBlock = KT.openNonBlock opts })
+        KT.OpenExcl   -> (WriteOnly, defaultFileFlags { creat = Just 0o666, exclusive = True, nonBlock = KT.openNonBlock opts })
+  fd <- openFd path unixMode flags
+  when (KT.openThenBlock opts) $
+    setFdOption fd NonBlockingRead False
+  pure fd
+
+parseEnvLines :: Text -> [(String, String)]
+parseEnvLines = catMaybes . map parseLine . T.lines
+  where
+    parseLine raw =
+      let line = T.strip raw
+      in if T.null line || T.isPrefixOf "#" line
+           then Nothing
+           else case T.breakOn "=" line of
+             (k, rest)
+               | T.null rest -> Nothing
+               | otherwise ->
+                   let key = T.strip k
+                       val = unquote (T.strip (T.drop 1 rest))
+                   in if T.null key then Nothing else Just (T.unpack key, T.unpack val)
+    unquote s
+      | T.length s >= 2 && T.head s == '"' && T.last s == '"'   = T.init (T.tail s)
+      | T.length s >= 2 && T.head s == '\'' && T.last s == '\'' = T.init (T.tail s)
+      | otherwise = s
+
+heredocFd :: Fd -> Text -> IO ()
+heredocFd targetFd txt = do
+  let bytes = TE.encodeUtf8 txt
+  mfd <- unsafeUseAsCStringLen bytes $ \(ptr, len) ->
+    c_sealed_memfd ptr (fromIntegral len)
+  if mfd >= 0
+    then moveFd targetFd (Fd mfd)
+    else do
+      (r, w) <- createPipe
+      flushStd
+      _ <- forkProcess $ do
+        closeFd r
+        h <- fdToHandle w
+        BS.hPut h bytes
+        hClose h
+        exitImmediately ExitSuccess
+      closeFd w
+      moveFd targetFd r
+
+checkC :: String -> IO CInt -> IO ()
+checkC label act = do
+  rc <- act
+  when (rc < 0) $ do
+    e <- getErrno
+    throwIO (errnoToIOError label e Nothing Nothing)
+
+applyLandlock :: [KT.LandlockRule (Val Posix)] -> IO ()
+applyLandlock rules = do
+  let paths = [(T.unpack p, KT.landlockAccessToCInt acc) | KT.LLPath acc (PosixVal p) <- rules]
+      nets  = [(fromIntegral port :: Word16, KT.landlockNetToCInt nk) | KT.LLNet nk port <- rules]
+      hasNetNone = any (\case KT.LLNetNone -> True; _ -> False) rules
+      scopeMask :: Word32
+      scopeMask = foldl (.|.) 0
+        [ case s of
+            KT.LLScopeSignals      -> 1
+            KT.LLScopeAbstractUnix -> 2
+        | KT.LLScope s <- rules
+        ]
+      restrictFs  = if null paths then 0 else 1
+      restrictNet = if hasNetNone || not (null nets) then 1 else 0
+  withMany withCString (map fst paths) $ \cPaths ->
+    withArray cPaths $ \pathPtr ->
+      withArray (map snd paths) $ \modePtr ->
+        withArray (map fst nets) $ \portPtr ->
+          withArray (map snd nets) $ \netKindPtr ->
+            checkC "sec.landlock" $
+              c_landlock_apply
+                restrictFs pathPtr modePtr (fromIntegral (length paths))
+                restrictNet portPtr netKindPtr (fromIntegral (length nets))
+                scopeMask
+
+waitChildTimeout :: ProcessID -> Int -> KT.Sig -> IO Int
+waitChildTimeout childPid ms sig =
+  alloca $ \outPtr -> do
+    checkC "timeout" (c_wait_pid_timeout childPid (fromIntegral ms) (KT.sigToCInt sig) outPtr)
+    fromIntegral <$> peek outPtr
+
+resolveUid :: Text -> IO Word32
+resolveUid t = case reads (T.unpack t) of
+  [(n :: Word32, "")] -> pure n
+  _                   -> fromIntegral . userID <$> getUserEntryForName (T.unpack t)
+
+resolveGid :: Text -> IO Word32
+resolveGid t = case reads (T.unpack t) of
+  [(n :: Word32, "")] -> pure n
+  _                   -> fromIntegral . groupID <$> getGroupEntryForName (T.unpack t)
+
+closeRangeFrom :: Fd -> IO ()
+closeRangeFrom (Fd start) = do
+  rc <- c_close_range (fromIntegral start) maxBound 0
+  when (rc < 0) $
+    forM_ [start .. 1024] $ \n ->
+      ignoreIO (closeFd (Fd n))
+
+-- ---------------------------------------------------------------------------
+-- Pure glob matcher + directory expansion
+
+-- | Match a single path segment against a POSIX glob pattern (@*@, @?@, @[...]@).
+matchGlob :: String -> String -> Bool
+matchGlob [] [] = True
+matchGlob ('*' : ps) []       = matchGlob ps []
+matchGlob ('*' : ps) s@(_:ss) = matchGlob ps s || matchGlob ('*' : ps) ss
+matchGlob ('?' : ps) (_ : ss) = matchGlob ps ss
+matchGlob ('[' : ps) (c : ss) =
+  case parseCharClass ps of
+    Just (neg, chars, rest) ->
+      let hit = c `elem` chars
+      in (if neg then not hit else hit) && matchGlob rest ss
+    Nothing -> c == '[' && matchGlob ps ss
+matchGlob (p : ps) (s : ss) = p == s && matchGlob ps ss
+matchGlob _ _ = False
+
+parseCharClass :: String -> Maybe (Bool, String, String)
+parseCharClass s =
+  let (neg, s1) = case s of
+        ('!' : r) -> (True, r)
+        ('^' : r) -> (True, r)
+        r         -> (False, r)
+  in go neg [] s1
+  where
+    go _   _   []                   = Nothing
+    go neg acc (']' : r)            = Just (neg, acc, r)
+    go neg acc (a : '-' : b : r) | b /= ']' = go neg (acc ++ [a .. b]) r
+    go neg acc (c : r)              = go neg (acc ++ [c]) r
+
+expandGlob :: FilePath -> IO [FilePath]
+expandGlob pat = do
+  let segs = splitDirectories pat
+  results <- case segs of
+    []       -> pure []
+    ("/" : r) -> go "/" r
+    r         -> go "." r
+  pure (sort (map stripDotPrefix results))
+  where
+    stripDotPrefix ('.' : '/' : rest) = rest
+    stripDotPrefix p                  = p
+
+    hasMeta s = any (`elem` ("*?[" :: String)) s
+
+    go dir [] = do
+      exists <- doesDirectoryExist dir
+      pure [dir | exists]
+    go dir [seg]
+      | not (hasMeta seg) = do
+          entries <- safeList dir
+          pure [dir </> seg | seg `elem` entries]
+      | otherwise = do
+          entries <- safeList dir
+          let matched = filter (\e -> not (hiddenMismatch seg e) && matchGlob seg e) entries
+          pure (map (dir </>) matched)
+    go dir (seg : rest)
+      | not (hasMeta seg) = do
+          let next = dir </> seg
+          isDir <- doesDirectoryExist next
+          if isDir then go next rest else pure []
+      | otherwise = do
+          entries <- safeList dir
+          let matched = filter (\e -> not (hiddenMismatch seg e) && matchGlob seg e) entries
+          fmap concat $ mapM (\e -> do
+            let next = dir </> e
+            isDir <- doesDirectoryExist next
+            if isDir then go next rest else pure []) matched
+
+    hiddenMismatch ('.' : _) _       = False
+    hiddenMismatch _         ('.' : _) = True
+    hiddenMismatch _         _       = False
+
+    safeList d = listDirectory d `catch` \(_ :: IOException) -> pure []
+
+-- ---------------------------------------------------------------------------
+-- KlineOpen / KlineTerm instances
+
+instance KlineOpen Posix where
+  newtype Val Posix     = PosixVal { unPosixVal :: Text }
+  newtype ListVal Posix = PosixList { unPosixList :: [Text] }
+
+  kLit        = PosixVal
+  kConcat vs  = PosixVal (T.concat (map unPosixVal vs))
+  kLitList vs = PosixList (map unPosixVal vs)
+  kConcatList ls = PosixList (concatMap unPosixList ls)
+
+  kCd (PosixVal dir) (Posix k) = Posix $ \ctx -> do
+    changeWorkingDirectory (T.unpack dir)
+    k ctx
+
+  kUmask mode (Posix k) = Posix $ \ctx -> do
+    void (setFileCreationMask mode)
+    k ctx
+
+  kEnvSet name (PosixVal val) (Posix k) = Posix $ \ctx -> do
+    setEnv (T.unpack name) (T.unpack val) True
+    k ctx
+
+  kEnvUnset name (Posix k) = Posix $ \ctx -> do
+    unsetEnv (T.unpack name)
+    k ctx
+
+  kEnvClear keep (Posix k) = Posix $ \ctx -> do
+    saved <- mapM (\n -> (n,) <$> getEnv (T.unpack n)) keep
+    clearEnv
+    forM_ saved $ \(n, mv) ->
+      forM_ mv $ \v -> setEnv (T.unpack n) v True
+    k ctx
+
+  kEnvLoad (PosixVal path) optional (Posix k) = Posix $ \ctx -> do
+    res <- try @IOException (BS.readFile (T.unpack path))
+    case res of
+      Left err
+        | optional && isDoesNotExistError err -> k ctx
+        | otherwise -> do
+            hPutStrLn stderr ("kline: env.load " <> T.unpack path <> ": " <> show err)
+            pure 111
+      Right bs -> do
+        forM_ (parseEnvLines (TE.decodeUtf8Lenient bs)) $ \(key, val) ->
+          setEnv key val True
+        k ctx
+
+  kFdOpen targetFd mode opts (PosixVal path) (Posix k) = Posix $ \ctx -> do
+    fd <- openFdWith mode opts (T.unpack path)
+    moveFd targetFd fd
+    k ctx
+
+  kFdCopy dst src (Posix k) = Posix $ \ctx -> do
+    when (dst /= src) (void (dupTo src dst))
+    k ctx
+
+  kFdMove dst src (Posix k) = Posix $ \ctx -> do
+    moveFd dst src
+    k ctx
+
+  kFdSwap a b (Posix k) = Posix $ \ctx -> do
+    when (a /= b) $ do
+      tmp <- dup a
+      void (dupTo b a)
+      void (dupTo tmp b)
+      closeFd tmp
+    k ctx
+
+  kFdClose fd (Posix k) = Posix $ \ctx -> do
+    closeFd fd
+    k ctx
+
+  kFdCloseFrom fd (Posix k) = Posix $ \ctx -> do
+    closeRangeFrom fd
+    k ctx
+
+  kFdHeredoc fd (PosixVal txt) (Posix k) = Posix $ \ctx -> do
+    heredocFd fd txt
+    k ctx
+
+  kFdLock (Fd fd) mode nb (Posix k) = Posix $ \ctx -> do
+    let ex = case mode of KT.LockExclusive -> 1; KT.LockShared -> 0
+    checkC "fd.lock" (c_flock fd ex (if nb then 1 else 0))
+    k ctx
+
+  kFdListenTcp targetFd (PosixVal host) port backlog (Posix k) = Posix $ \ctx -> do
+    sfd <- withCString (T.unpack host) $ \chost ->
+      c_listen_tcp chost (fromIntegral port) (fromIntegral backlog)
+    when (sfd < 0) $ do
+      e <- getErrno
+      throwIO (errnoToIOError "fd.listen_tcp" e Nothing Nothing)
+    moveFd targetFd (Fd sfd)
+    k ctx
+
+  kFdListenUnix targetFd (PosixVal path) backlog (Posix k) = Posix $ \ctx -> do
+    sfd <- withCString (T.unpack path) $ \cpath ->
+      c_listen_unix cpath (fromIntegral backlog)
+    when (sfd < 0) $ do
+      e <- getErrno
+      throwIO (errnoToIOError "fd.listen_unix" e Nothing Nothing)
+    moveFd targetFd (Fd sfd)
+    k ctx
+
+  kNoNewPrivs (Posix k) = Posix $ \ctx -> do
+    checkC "sec.no_new_privs" c_no_new_privs
+    k ctx
+
+  kLandlock rules (Posix k) = Posix $ \ctx -> do
+    applyLandlock rules
+    k ctx
+
+  kRlimit lims (Posix k) = Posix $ \ctx -> do
+    forM_ lims $ \(kind, val) ->
+      checkC ("sec.rlimit " <> T.unpack (KT.rlimitName kind))
+        (c_setrlimit (KT.rlimitToCInt kind) val)
+    k ctx
+
+  kUidGid (PosixVal u) (PosixVal g) (Posix k) = Posix $ \ctx -> do
+    uid <- resolveUid u
+    gid <- resolveGid g
+    checkC "sec.uidgid" (c_uidgid uid gid)
+    k ctx
+
+  kCapDrop keep (Posix k) = Posix $ \ctx -> do
+    let cCaps = map KT.capToCInt keep
+    withArray cCaps $ \ptr ->
+      checkC "sec.cap_drop" (c_cap_drop ptr (fromIntegral (length cCaps)))
+    k ctx
+
+  kSeccomp spec (Posix k) = Posix $ \ctx -> do
+    case spec of
+      KT.SeccompByProfile prof ->
+        checkC "sec.seccomp" (c_seccomp_profile (KT.seccompProfileToCInt prof))
+      KT.SeccompByFile (PosixVal path) ->
+        withCString (T.unpack path) (checkC "sec.seccomp" . c_seccomp_file)
+    k ctx
+
+  kUnshare nss mapRoot (Posix k) = Posix $ \ctx -> do
+    let mask = foldl (.|.) 0 (map KT.nsBit nss)
+        mr   = if mapRoot then 1 else 0
+    rc <- c_unshare mask mr
+    if rc == 0
+      then k ctx
+      else do
+        e <- getErrno
+        -- Linux returns EINVAL from unshare(CLONE_NEWUSER) if an RTS helper
+        -- thread (such as ghc_ticker) exists in the process. Forking drops to
+        -- a strictly single-threaded child so unshare succeeds even when
+        -- embedded as a library without +RTS -V0.
+        if e == eINVAL && KT.NsUser `elem` nss
+          then do
+            let child = Posix $ \cctx -> do
+                  checkC "ns.unshare" (c_unshare mask mr)
+                  k cctx
+            p <- spawnChild child ctx
+            waitForPid p
+          else throwIO (errnoToIOError "ns.unshare" e Nothing Nothing)
+
+  kHostname (PosixVal h) (Posix k) = Posix $ \ctx -> do
+    withCString (T.unpack h) (checkC "ns.hostname" . c_sethostname)
+    k ctx
+
+  kMountTmpfs (PosixVal target) msz (Posix k) = Posix $ \ctx -> do
+    let sz = maybe 0 id msz
+    withCString (T.unpack target) (\ct -> checkC "ns.tmpfs" (c_mount_tmpfs ct sz))
+    k ctx
+
+  kMountBind (PosixVal src) (PosixVal dst) ro (Posix k) = Posix $ \ctx -> do
+    withCString (T.unpack src) $ \csrc ->
+      withCString (T.unpack dst) $ \cdst ->
+        checkC (if ro then "ns.bind_ro" else "ns.bind_rw") (c_mount_bind csrc cdst (if ro then 1 else 0))
+    k ctx
+
+  kPdeathsig sig (Posix k) = Posix $ \ctx -> do
+    let expected = maybe 0 id (posixExpectedPpid ctx)
+    checkC "proc.pdeathsig" (c_set_pdeathsig (KT.sigToCInt sig) expected)
+    k ctx
+
+  kSubreaper (Posix k) = Posix $ \ctx -> do
+    checkC "proc.subreaper" c_set_subreaper
+    k ctx
+
+  kCgroupEnter (PosixVal dir) (Posix k) = Posix $ \ctx -> do
+    withCString (T.unpack dir) (checkC "proc.cgroup" . c_cgroup_enter)
+    k ctx
+
+  kCgroupKill (PosixVal dir) (Posix k) = Posix $ \ctx -> do
+    withCString (T.unpack dir) (checkC "proc.cgroup_kill" . c_cgroup_kill)
+    k ctx
+
+  kEnvGet name mdef doTake k = Posix $ \ctx -> do
+    mv <- getEnv (T.unpack name)
+    when doTake (unsetEnv (T.unpack name))
+    case mv of
+      Just v  -> unPosix (k (PosixVal (T.pack v))) ctx
+      Nothing -> case mdef of
+        Just d  -> unPosix (k d) ctx
+        Nothing -> do
+          hPutStrLn stderr ("kline: required env var not set: " <> T.unpack name)
+          pure 100
+
+  kCapture sub opts k = Posix $ \ctx -> do
+    (r, w) <- createPipe
+    flushStd
+    p <- forkProcess $ do
+      closeFd r
+      moveFd stdOutput w
+      code <-
+        (unPosix sub ctx { posixChainPrefix = [] }
+          `catch` \(ExecFailure prog err) -> do
+            hPutStrLn stderr ("kline: exec " <> prog <> ": " <> show err)
+            pure (if isDoesNotExistError err then 127 else 126))
+          `catch` \(someErr :: SomeException) -> do
+            hPutStrLn stderr ("kline: " <> show someErr)
+            pure 111
+      flushStd
+      exitIntImmediately code
+    closeFd w
+    bs <- readAllFd r
+    code <- waitForPid p
+    if code /= 0 && not (KT.capAllowFail opts)
+      then pure code
+      else do
+        let raw = TE.decodeUtf8Lenient bs
+            val = if KT.capChomp opts then chompOne raw else raw
+        unPosix (k (PosixVal val)) ctx
+
+  kReadStdin chomp k = Posix $ \ctx -> do
+    dupIn <- dup stdInput
+    bs <- readAllFd dupIn
+    let raw = TE.decodeUtf8Lenient bs
+        val = if chomp then chompOne raw else raw
+    unPosix (k (PosixVal val)) ctx
+
+  kGlob (PosixVal pat) allowEmpty k = Posix $ \ctx -> do
+    matches <- map T.pack <$> expandGlob (T.unpack pat)
+    if null matches && not allowEmpty
+      then do
+        hPutStrLn stderr ("kline: glob matched no files: " <> T.unpack pat)
+        pure 100
+      else unPosix (k (PosixList matches)) ctx
+
+  kSplit (PosixVal delim) (PosixVal val) k = Posix $ \ctx ->
+    let parts
+          | T.null val   = []
+          | T.null delim = map T.singleton (T.unpack val)
+          | otherwise    = T.splitOn delim val
+    in unPosix (k (PosixList parts)) ctx
+
+  kCwd k = Posix $ \ctx -> do
+    d <- getWorkingDirectory
+    unPosix (k (PosixVal (T.pack d))) ctx
+
+  kPid k = Posix $ \ctx -> do
+    p <- getProcessID
+    unPosix (k (PosixVal (T.pack (show p)))) ctx
+
+  kArgs k = Posix $ \ctx -> unPosix (k (PosixList (posixArgs ctx))) ctx
+
+  kGuard negated sub (Posix k) = Posix $ \ctx -> do
+    p <- spawnChild sub ctx
+    code <- waitForPid p
+    let ok = if negated then code /= 0 else code == 0
+    if ok
+      then k ctx
+      else pure (if negated then 1 else code)
+
+  kTry sub k = Posix $ \ctx -> do
+    p <- spawnChild sub ctx
+    code <- waitForPid p
+    unPosix (k (PosixVal (T.pack (show code)))) ctx
+
+  kBranch cond thn els k = Posix $ \ctx -> do
+    b <- evalCond cond ctx
+    p <- spawnChild (if b then thn else els) ctx
+    code <- waitForPid p
+    unPosix (k (PosixVal (T.pack (show code)))) ctx
+
+  kSplice cond thn els k = Posix $ \ctx -> do
+    b <- evalCond cond ctx
+    unPosix ((if b then thn else els) k) ctx
+
+  kMatch (PosixVal scrut) arms def k = Posix $ \ctx -> do
+    let chosen = pickArm scrut [(map unPosixVal ps, b) | (ps, b) <- arms] def
+    p <- spawnChild chosen ctx
+    code <- waitForPid p
+    unPosix (k (PosixVal (T.pack (show code)))) ctx
+
+  kSpliceMatch (PosixVal scrut) arms def k = Posix $ \ctx ->
+    let chosen = pickArm scrut [(map unPosixVal ps, f) | (ps, f) <- arms] def
+    in unPosix (chosen k) ctx
+
+  kPipe producer k = Posix $ \ctx -> do
+    (r, w) <- createPipe
+    flushStd
+    p <- forkProcess $ do
+      closeFd r
+      moveFd stdOutput w
+      code <-
+        (unPosix producer ctx { posixChainPrefix = [] }
+          `catch` \(ExecFailure prog err) -> do
+            hPutStrLn stderr ("kline: exec " <> prog <> ": " <> show err)
+            pure (if isDoesNotExistError err then 127 else 126))
+          `catch` \(someErr :: SomeException) -> do
+            hPutStrLn stderr ("kline: " <> show someErr)
+            pure 111
+      flushStd
+      exitIntImmediately code
+    closeFd w
+    moveFd stdInput r
+    unPosix (k (PosixVal (T.pack (show p)))) ctx
+
+  kSpawn sub k = Posix $ \ctx -> do
+    p <- spawnChild sub ctx
+    unPosix (k (PosixVal (T.pack (show p)))) ctx
+
+  kWait (PosixVal pidTxt) k = Posix $ \ctx ->
+    case reads (T.unpack pidTxt) of
+      [(n :: Int, "")] -> do
+        code <- waitForPid (fromIntegral n)
+        unPosix (k (PosixVal (T.pack (show code)))) ctx
+      _ -> do
+        hPutStrLn stderr ("kline: invalid pid: " <> T.unpack pidTxt)
+        pure 100
+
+  kEach mJobs (PosixList xs) k = Posix $ \ctx -> do
+    let maxPar = max 1 (maybe 1 id mJobs)
+    if maxPar <= 1
+      then goSeq xs ctx
+      else goPar maxPar Set.empty 0 xs ctx
+    where
+      goSeq [] _ = pure 0
+      goSeq (v : vs) ctx = do
+        p <- spawnChild (k (PosixVal v)) ctx
+        code <- waitForPid p
+        if code /= 0 then pure code else goSeq vs ctx
+
+      goPar maxPar active firstErr remaining ctx
+        | Set.size active < maxPar, (v : vs) <- remaining = do
+            p <- spawnChild (k (PosixVal v)) ctx
+            goPar maxPar (Set.insert p active) firstErr vs ctx
+        | Set.null active = pure firstErr
+        | otherwise = do
+            mres <- getAnyProcessStatus True False
+            case mres of
+              Nothing -> pure firstErr
+              Just (p, st) ->
+                let active' = Set.delete p active
+                    code    = exitStatusToInt st
+                    err'    = if firstErr == 0 && code /= 0 then code else firstErr
+                in goPar maxPar active' err' remaining ctx
+
+  kEachLine (PosixVal delim) k = Posix $ \ctx -> do
+    dupIn <- dup stdInput
+    bs <- readAllFd dupIn
+    let raw = TE.decodeUtf8Lenient bs
+        trimmed = maybe raw id (T.stripSuffix delim raw)
+        items
+          | T.null raw   = []
+          | T.null delim = [raw]
+          | otherwise    = T.splitOn delim trimmed
+    go items ctx
+    where
+      go [] _ = pure 0
+      go (v : vs) ctx = do
+        p <- spawnChild (k (PosixVal v)) ctx
+        code <- waitForPid p
+        if code /= 0 then pure code else go vs ctx
+
+  kDefer cleanup k = Posix $ \ctx -> do
+    p <- spawnChild k ctx
+    code <- waitForPid p
+    pc <- spawnChild cleanup ctx
+    ccode <- waitForPid pc
+    pure (if code /= 0 then code else ccode)
+
+  kTimeout ms sig sub (Posix k) = Posix $ \ctx -> do
+    p <- spawnChild sub ctx
+    code <- waitChildTimeout p ms sig
+    if code == 0 then k ctx else pure code
+
+  kTryExec sub k = Posix $ \ctx ->
+    unPosix sub ctx `catch` \(_ :: ExecFailure) -> unPosix k ctx
+
+  kChain (PosixVal prog) args (Posix k) = Posix $ \ctx ->
+    let added = T.unpack prog : expandArgs args
+    in k ctx { posixChainPrefix = posixChainPrefix ctx ++ added }
+
+instance KlineTerm Posix where
+  kExec (PosixVal prog) args = Posix $ \ctx -> do
+    let cmd = posixChainPrefix ctx ++ (T.unpack prog : expandArgs args)
+    case cmd of
+      []         -> pure 0
+      (p : rest) -> do
+        flushStd
+        executeFile p True rest Nothing
+          `catch` \(err :: IOException) -> throwIO (ExecFailure p err)
+
+  kExit code = Posix $ \_ -> pure code
+
+  kOrElse a b = Posix $ \ctx -> do
+    p <- spawnChild a ctx
+    code <- waitForPid p
+    if code == 0 then pure 0 else unPosix b ctx
+
+  kBranchTail cond thn els = Posix $ \ctx -> do
+    b <- evalCond cond ctx
+    unPosix (if b then thn else els) ctx
+
+  kMatchTail (PosixVal scrut) arms def = Posix $ \ctx ->
+    let chosen = pickArm scrut [(map unPosixVal ps, b) | (ps, b) <- arms] def
+    in unPosix chosen ctx
+
+  kRepeatWhile okCodes sub = Posix $ \ctx -> go ctx
+    where
+      go ctx = do
+        p <- spawnChild sub ctx
+        code <- waitForPid p
+        if code `elem` okCodes then go ctx else pure code
+
+  kTimeoutTail ms sig sub = Posix $ \ctx -> do
+    p <- spawnChild sub ctx
+    waitChildTimeout p ms sig
