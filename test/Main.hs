@@ -12,7 +12,7 @@ import System.Posix.Process (ProcessStatus (..), exitImmediately, forkProcess, g
 
 import System.Posix.Types (Fd (..))
 import Kline
-import Kline.Backend.Plan (renderPlan)
+import Kline.Backend.Plan (renderModulePlan, renderPlan)
 import Kline.Backend.Posix (runPosix)
 import Kline.Backend.Sim (MockOS (..), SimMount (..), defaultMockOS, runSim)
 import Kline.Frontend.Check (CheckedModule (..), checkModule, checkScript, selectEntry)
@@ -148,7 +148,7 @@ testEachMultiShotAndPipe = do
     , assertEq "pipeAll exit" 0 c2
     , assertEq "pipeAll wires stdout -> stdin" "bar\nbaz\n" (simStdout os2)
     , assertEq "tryExec falls back on ENOENT" (0, "fallback\n") (c3, simStdout os3)
-    , assertTrue "plan renders each continuation" (T.isInfixOf "each $item0 in [a, b, c]" planTxt) (T.unpack planTxt)
+    , assertTrue "plan renders each continuation" (T.isInfixOf "each item0 in [a, b, c]" planTxt) (T.unpack planTxt)
     ]
 
 -- ---------------------------------------------------------------------------
@@ -1343,8 +1343,63 @@ testPivotRootAndMounts = do
         (0, "kline-pivot|hello-pivot|ENOENT|EROFS|EROFS")
         (rc, got)
 
+  -- 4. Canonical Plan -> parseScript -> checkScript -> Sim round-trip law + renderModulePlan!
+  let complexProg :: KlineTerm r => Closed r
+      complexProg = closed $ do
+        subreaper
+        pdeathsig SigTerm
+        unshare [NsUser, NsNet, NsMount, NsUts] False
+        setHostname (lit "kline-rt")
+        mountTmpfs (lit "/mnt") (Just (64 * 1024 * 1024))
+        mountBindRo (lit "/usr") (lit "/mnt/usr")
+        mountSymlink (lit "usr/bin") (lit "/mnt/bin")
+        pivotRoot (lit "/mnt")
+        mountRemountRo (lit "/")
+        capDrop []
+        rlimit [(RlimNofile, 4096), (RlimCore, 0)]
+        noNewPrivs
+        landlock [LLPath LLReadExec (lit "/usr"), LLNetNone, LLScope LLScopeSignals]
+        seccomp (SeccompByProfile SeccompHardened)
+        val <- envGetOr "GREET" (lit "hello $literal 'quoted'\nline2")
+        fdHeredoc (Fd 3) (lit "heredoc $raw\nbody")
+        _ <- branch (CondEq val (lit "nope"))
+          (closed (exec (lit "echo") [arg (lit "wrong")]))
+          (closed (exec (lit "echo") [arg (concatVals [lit "ok:", val])]))
+        exec (lit "echo") [arg (lit "done")]
+
+      emitted = renderPlan complexProg
+      (rcOrig, osOrig) = runSim defaultMockOS complexProg
+  rRoundTrip <- case parseScript "<roundtrip>" emitted >>= checkScript of
+    Left d -> pure (Fail "Plan -> .kl round-trip parse/check" (T.unpack (formatDiag d) <> "\n---\n" <> T.unpack emitted))
+    Right checked -> do
+      let (rcRt, osRt) = runSim defaultMockOS (lowerScript checked)
+      assertEq "canonical renderPlan round-trips through parseScript/checkScript with identical Sim execution"
+        (rcOrig, simStdout osOrig, simMounts osOrig, simLandlock osOrig, simSeccomp osOrig)
+        (rcRt,   simStdout osRt,   simMounts osRt,   simLandlock osRt,   simSeccomp osRt)
+
+  let modMeta = Map.fromList
+        [ ("schema", MetaStr "maur.plan/v1")
+        , ("steps", MetaList [MetaStr "step1", MetaStr "step2"])
+        , ("caps", MetaObj (Map.singleton "step1" (MetaList [MetaStr "net:none"])))
+        ]
+      modText = renderModulePlan modMeta
+        [ ("step1", closed (exec (lit "echo") [arg (lit "s1")]))
+        , ("step2", closed (exec (lit "echo") [arg (lit "s2")]))
+        ]
+  rModulePlan <- case parseScript "<mod-plan>" modText >>= checkModule of
+    Left d -> pure (Fail "renderModulePlan parse/check" (T.unpack (formatDiag d) <> "\n---\n" <> T.unpack modText))
+    Right cm ->
+      case (selectEntry (Just "step1") cm, selectEntry (Just "step2") cm) of
+        (Right c1, Right c2) ->
+          let (_, o1) = runSim defaultMockOS (lowerScript c1)
+              (_, o2) = runSim defaultMockOS (lowerScript c2)
+          in assertEq "renderModulePlan emits valid multi-entry .kl module with meta & executable entries"
+               (Just (MetaStr "maur.plan/v1"), "s1\n", "s2\n")
+               (Map.lookup "schema" (cmMeta cm), simStdout o1, simStdout o2)
+        other -> pure (Fail "renderModulePlan entries" (show other))
+
   removeDirectoryRecursive tmp
-  pure [rTypestate, rPlanSim, rLive]
+  pure [rTypestate, rPlanSim, rLive, rRoundTrip, rModulePlan]
 
 -- ---------------------------------------------------------------------------
 -- Main

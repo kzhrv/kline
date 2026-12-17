@@ -1,14 +1,22 @@
--- | Static dry-run continuation visualizer backend for @kline@.
+-- | Canonical executable @.kl@ assembly & static dry-run continuation backend
+-- for @kline@.
 --
--- Symbolically evaluates every 'Cont' binder with fresh names (@$v0@, @$v1@,
--- ...) and renders the complete fused continuation structure without executing
--- any OS syscalls.
+-- Symbolically evaluates every 'Cont' binder with deterministic fresh names
+-- (@v0@, @v1@, ...) and renders strictly valid, canonical, parseable @.kl@
+-- syntax without executing any OS syscalls. The emitted assembly round-trips
+-- cleanly through @parseScript >=> checkScript@ (and @parseScript >=> checkModule@
+-- for multi-entry 'renderModulePlan' modules), so the inspected/attested plan
+-- *is* the executable continuation.
 module Kline.Backend.Plan
   ( Plan (..)
   , renderPlan
+  , renderModulePlan
+  , renderMetaBlock
   ) where
 
 import Control.Monad.State.Strict (State, evalState, state)
+import Data.Char (isDigit)
+import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Word (Word64)
@@ -17,43 +25,174 @@ import System.Posix.Types (Fd (..))
 
 import Kline.Algebra
 import Kline.Cont (Closed)
+import Kline.Frontend.Meta (Meta, MetaVal (..))
 import Kline.Types
 
 newtype Plan = Plan { unPlan :: State Int [Text] }
 
--- | Render a closed @kline@ program as a human-readable continuation plan.
+-- | Render a closed @kline@ program as canonical, parseable @.kl@ assembly.
 renderPlan :: Closed Plan -> Text
 renderPlan (Plan m) = T.unlines (evalState m 0)
 
-freshSym :: Text -> State Int Text
-freshSym pfx = state (\n -> ("$" <> pfx <> T.pack (show n), n + 1))
+-- | Render a multi-entry @kline@ assembly module (@meta { ... }@ plus named
+-- @entry <name> { ... }@ blocks) that parses cleanly via @parseScript >=> checkModule@.
+renderModulePlan :: Meta -> [(Text, Closed Plan)] -> Text
+renderModulePlan meta entries =
+  let metaLines = if Map.null meta then [] else renderMetaLines meta ++ [""]
+      entryBlocks = concatMap renderOne entries
+  in T.unlines (metaLines ++ entryBlocks)
+  where
+    renderOne (nm, Plan m) =
+      let bodyLs = evalState m 0
+      in ("entry " <> nm <> " {") : indent bodyLs ++ ["}", ""]
 
-freshListSym :: Text -> State Int Text
-freshListSym pfx = state (\n -> ("@" <> pfx <> T.pack (show n), n + 1))
+-- | Render a static 'Meta' map as a valid @meta { ... }@ block.
+renderMetaBlock :: Meta -> Text
+renderMetaBlock m = T.unlines (renderMetaLines m)
+
+renderMetaLines :: Meta -> [Text]
+renderMetaLines m
+  | Map.null m = ["meta {}"]
+  | otherwise =
+      ["meta {"]
+        ++ concatMap (renderMetaField 2) (Map.toAscList m)
+        ++ ["}"]
+
+renderMetaField :: Int -> (Text, MetaVal) -> [Text]
+renderMetaField ind (k, v) =
+  let pad = T.replicate ind " "
+  in case v of
+       MetaObj o ->
+         if Map.null o
+           then [pad <> k <> " = {}"]
+           else [pad <> k <> " = {"]
+                  ++ concatMap (renderMetaField (ind + 2)) (Map.toAscList o)
+                  ++ [pad <> "}"]
+       other ->
+         [pad <> k <> " = " <> renderMetaValInline other]
+
+renderMetaValInline :: MetaVal -> Text
+renderMetaValInline = \case
+  MetaStr s      -> doubleQuoteLit s
+  MetaInt n      -> T.pack (show n)
+  MetaBool True  -> "true"
+  MetaBool False -> "false"
+  MetaList xs    -> "[" <> T.intercalate ", " (map renderMetaValInline xs) <> "]"
+  MetaObj o      ->
+    if Map.null o
+      then "{}"
+      else "{ " <> T.intercalate ", " [k <> " = " <> renderMetaValInline v | (k, v) <- Map.toAscList o] <> " }"
+
+freshName :: Text -> State Int Text
+freshName pfx = state (\n -> (pfx <> T.pack (show n), n + 1))
 
 indent :: [Text] -> [Text]
 indent = map ("  " <>)
 
-quote :: Text -> Text
-quote t
-  | T.null t || T.any (\c -> c == ' ' || c == '\t' || c == '\n' || c == '"') t =
-      T.pack (show (T.unpack t))
-  | otherwise = t
+-- ---------------------------------------------------------------------------
+-- Lossless .kl literal & value serialization
+
+isWordChar :: Char -> Bool
+isWordChar c =
+  c > ' ' && c < '\x7f' && c `notElem` ("#;{}[],\"'$@=<>!|\\" :: String)
+
+-- | True when a literal token lexes back identically as a bare @TokWord@
+-- (no special delimiters, no @<digits>..@ range split, and not empty).
+isSafeBareWord :: Text -> Bool
+isSafeBareWord t
+  | T.null t = False
+  | not (T.all isWordChar t) = False
+  | otherwise =
+      let (digs, rest) = T.span isDigit t
+      in not (not (T.null digs) && ".." `T.isPrefixOf` rest)
+
+doubleQuoteLit :: Text -> Text
+doubleQuoteLit t = "\"" <> escapeDoubleLit t <> "\""
+
+escapeDoubleLit :: Text -> Text
+escapeDoubleLit = T.concatMap esc
+  where
+    esc '\\' = "\\\\"
+    esc '"'  = "\\\""
+    esc '$'  = "\\$"
+    esc '\n' = "\\n"
+    esc '\r' = "\\r"
+    esc '\t' = "\\t"
+    esc c    = T.singleton c
+
+renderLit :: Text -> Text
+renderLit t
+  | isSafeBareWord t = t
+  | not (T.elem '\'' t) && not (T.elem '\n' t) && not (T.elem '\r' t) =
+      "'" <> t <> "'"
+  | otherwise =
+      doubleQuoteLit t
+
+renderVal :: Val Plan -> Text
+renderVal (PlanVal pv) = case pv of
+  PVLit t  -> renderLit t
+  PVVar nm -> "$" <> nm
+  PVConcat parts ->
+    case flattenParts parts of
+      []        -> "''"
+      [PVLit t] -> renderLit t
+      [PVVar v] -> "$" <> v
+      ps        -> "\"" <> T.concat (map renderInterpPart ps) <> "\""
+  where
+    flattenParts = concatMap \case
+      PVConcat xs -> flattenParts xs
+      PVLit ""    -> []
+      x           -> [x]
+
+    renderInterpPart = \case
+      PVLit t    -> escapeDoubleLit t
+      PVVar nm   -> "${" <> nm <> "}"
+      PVConcat _ -> ""
+
+renderListVal :: ListVal Plan -> Text
+renderListVal (PlanList pl) = case pl of
+  PLLit xs -> "[" <> T.intercalate ", " (map renderVal xs) <> "]"
+  PLVar nm -> "@" <> nm
+  PLConcat ls -> T.unwords (map (renderListVal . PlanList) ls)
 
 renderArgs :: [Arg (Val Plan) (ListVal Plan)] -> Text
 renderArgs = T.unwords . map \case
-  ArgVal (PlanVal v)     -> quote v
-  ArgSplice (PlanList l) -> l
+  ArgVal v     -> renderVal v
+  ArgSplice lv -> renderListVal lv
 
-renderCond :: Cond Plan (Val Plan) -> State Int Text
-renderCond (CondEq (PlanVal a) (PlanVal b))  = pure (quote a <> " == " <> quote b)
-renderCond (CondNeq (PlanVal a) (PlanVal b)) = pure (quote a <> " != " <> quote b)
-renderCond (CondNot c)   = ("! " <>) <$> renderCond c
-renderCond (CondBlock (Plan b)) = do
+renderCondLines :: Cond Plan (Val Plan) -> State Int [Text]
+renderCondLines (CondEq a b)  = pure [renderVal a <> " == " <> renderVal b]
+renderCondLines (CondNeq a b) = pure [renderVal a <> " != " <> renderVal b]
+renderCondLines (CondNot c)   = do
+  ls <- renderCondLines c
+  pure $ case ls of
+    []       -> ["! {}"]
+    (x : xs) -> ("! " <> x) : xs
+renderCondLines (CondBlock (Plan b)) = do
   ls <- b
-  case ls of
-    [single] -> pure ("{ " <> single <> " }")
-    _        -> pure ("{ " <> T.intercalate "; " ls <> " }")
+  pure $ case ls of
+    []       -> ["{}"]
+    [single] -> ["{ " <> single <> " }"]
+    _        -> "{" : indent ls ++ ["}"]
+
+attachHeader :: Text -> [Text] -> Text -> [Text]
+attachHeader pfx condLs suffix = case condLs of
+  []  -> [pfx <> suffix]
+  [x] -> [pfx <> x <> suffix]
+  _   ->
+    let firstL = pfx <> headOr "" condLs
+        midLs  = drop 1 (initSafe condLs)
+        lastL  = lastOr "" condLs <> suffix
+    in firstL : midLs ++ [lastL]
+  where
+    headOr d []      = d
+    headOr _ (x : _) = x
+    initSafe []      = []
+    initSafe [_]     = []
+    initSafe (x : xs) = x : initSafe xs
+    lastOr d []      = d
+    lastOr _ [x]     = x
+    lastOr d (_ : xs) = lastOr d xs
 
 renderMode :: OpenMode -> Text
 renderMode OpenRead   = "read"
@@ -67,17 +206,17 @@ renderFd (Fd n) = T.pack (show n)
 
 renderRule :: LandlockRule (Val Plan) -> Text
 renderRule = \case
-  LLPath LLRead (PlanVal p)          -> "ro " <> quote p
-  LLPath LLReadExec (PlanVal p)      -> "rx " <> quote p
-  LLPath LLReadWrite (PlanVal p)     -> "rw " <> quote p
-  LLPath LLReadWriteExec (PlanVal p) -> "rwx " <> quote p
-  LLNet LLBindTcp port               -> "tcp_bind " <> T.pack (show port)
-  LLNet LLConnectTcp port            -> "tcp_connect " <> T.pack (show port)
-  LLNet LLBindUdp port               -> "udp_bind " <> T.pack (show port)
-  LLNet LLConnectUdp port            -> "udp_connect " <> T.pack (show port)
-  LLNetNone                          -> "net none"
-  LLScope LLScopeSignals             -> "scope signals"
-  LLScope LLScopeAbstractUnix        -> "scope abstract_unix"
+  LLPath LLRead p          -> "ro " <> renderVal p
+  LLPath LLReadExec p      -> "rx " <> renderVal p
+  LLPath LLReadWrite p     -> "rw " <> renderVal p
+  LLPath LLReadWriteExec p -> "rwx " <> renderVal p
+  LLNet LLBindTcp port     -> "tcp_bind " <> T.pack (show port)
+  LLNet LLConnectTcp port  -> "tcp_connect " <> T.pack (show port)
+  LLNet LLBindUdp port     -> "udp_bind " <> T.pack (show port)
+  LLNet LLConnectUdp port  -> "udp_connect " <> T.pack (show port)
+  LLNetNone                -> "net none"
+  LLScope LLScopeSignals      -> "scope signals"
+  LLScope LLScopeAbstractUnix -> "scope abstract_unix"
 
 renderLim :: (RlimitKind, Word64) -> Text
 renderLim (k, v) =
@@ -85,52 +224,75 @@ renderLim (k, v) =
 
 renderMatchArm :: [Val Plan] -> [Text] -> [Text]
 renderMatchArm pats bodyLs =
-  let patTxt = T.intercalate " | " (map (quote . unPlanVal) pats)
+  let patTxt = T.intercalate " | " (map renderMatchPat pats)
   in (patTxt <> " {") : indent bodyLs ++ ["}"]
+  where
+    renderMatchPat (PlanVal (PVLit "_")) = "'_'"
+    renderMatchPat v                     = renderVal v
 
 renderWildcardArm :: [Text] -> [Text]
-renderWildcardArm bodyLs = ("_ {") : indent bodyLs ++ ["}"]
+renderWildcardArm bodyLs = "_ {" : indent bodyLs ++ ["}"]
+
+data PVal
+  = PVLit !Text
+  | PVVar !Text
+  | PVConcat ![PVal]
+  deriving (Eq, Show)
+
+data PList
+  = PLLit ![Val Plan]
+  | PLVar !Text
+  | PLConcat ![PList]
 
 instance KlineOpen Plan where
-  newtype Val Plan     = PlanVal { unPlanVal :: Text }
-  newtype ListVal Plan = PlanList { unPlanList :: Text }
+  newtype Val Plan     = PlanVal { unPlanVal :: PVal }
+  newtype ListVal Plan = PlanList { unPlanList :: PList }
 
-  kLit           = PlanVal
-  kConcat vs     = PlanVal (T.concat (map unPlanVal vs))
-  kLitList xs    = PlanList ("[" <> T.intercalate ", " (map (quote . unPlanVal) xs) <> "]")
-  kConcatList ls = PlanList (T.intercalate " ++ " (map unPlanList ls))
+  kLit           = PlanVal . PVLit
+  kConcat vs     = PlanVal (PVConcat (map unPlanVal vs))
+  kLitList xs    = PlanList (PLLit xs)
+  kConcatList ls = PlanList (flattenLists (map unPlanList ls))
+    where
+      flattenLists xs = case concatMap (\case PLConcat ys -> ys; y -> [y]) xs of
+        [single] -> single
+        flat
+          | all (\case PLLit _ -> True; _ -> False) flat ->
+              PLLit (concat [es | PLLit es <- flat])
+          | otherwise -> PLConcat flat
 
-  kCd (PlanVal dir) (Plan k)       = Plan ((("fs.cd " <> quote dir) :) <$> k)
-  kUmask mode (Plan k)             = Plan ((("fs.umask 0" <> T.pack (showOct mode "")) :) <$> k)
-  kEnvSet n (PlanVal v) (Plan k)   = Plan ((("env.set " <> n <> " " <> quote v) :) <$> k)
-  kEnvUnset n (Plan k)             = Plan ((("env.unset " <> n) :) <$> k)
-  kEnvClear ks (Plan k)            = Plan ((("env.clear keep=[" <> T.intercalate ", " ks <> "]") :) <$> k)
-  kEnvLoad (PlanVal p) opt (Plan k) =
-    Plan ((("env.load " <> quote p <> if opt then " optional=true" else "") :) <$> k)
+  kCd dir (Plan k)       = Plan ((("fs.cd " <> renderVal dir) :) <$> k)
+  kUmask mode (Plan k)   = Plan ((("fs.umask 0" <> T.pack (showOct mode "")) :) <$> k)
+  kEnvSet n v (Plan k)   = Plan ((("env.set " <> n <> " " <> renderVal v) :) <$> k)
+  kEnvUnset n (Plan k)   = Plan ((("env.unset " <> n) :) <$> k)
+  kEnvClear ks (Plan k)  =
+    let keepTxt = if null ks then "" else " keep=[" <> T.intercalate ", " ks <> "]"
+    in Plan ((("env.clear" <> keepTxt) :) <$> k)
+  kEnvLoad p opt (Plan k) =
+    Plan ((("env.load " <> renderVal p <> if opt then " optional=true" else "") :) <$> k)
 
-  kFdOpen fd m opts (PlanVal p) (Plan k) =
+  kFdOpen fd m opts p (Plan k) =
     let flags =
           (if openNonBlock opts then " nonblock=true" else "")
             <> (if openThenBlock opts then " then_block=true" else "")
-    in Plan ((("fd.open " <> renderFd fd <> " " <> renderMode m <> " " <> quote p <> flags) :) <$> k)
+    in Plan ((("fd.open " <> renderFd fd <> " " <> renderMode m <> " " <> renderVal p <> flags) :) <$> k)
 
-  kFdCopy dst src (Plan k)            = Plan ((("fd.copy " <> renderFd dst <> " <- " <> renderFd src) :) <$> k)
-  kFdMove dst src (Plan k)            = Plan ((("fd.move " <> renderFd dst <> " <- " <> renderFd src) :) <$> k)
-  kFdSwap a b (Plan k)                = Plan ((("fd.swap " <> renderFd a <> " " <> renderFd b) :) <$> k)
-  kFdClose fd (Plan k)                = Plan ((("fd.close " <> renderFd fd) :) <$> k)
-  kFdCloseFrom fd (Plan k)            = Plan ((("fd.close " <> renderFd fd <> "..") :) <$> k)
-  kFdHeredoc fd (PlanVal txt) (Plan k) = Plan ((("fd.heredoc " <> renderFd fd <> " " <> quote txt) :) <$> k)
+  kFdCopy dst src (Plan k)       = Plan ((("fd.copy " <> renderFd dst <> " <- " <> renderFd src) :) <$> k)
+  kFdMove dst src (Plan k)       = Plan ((("fd.move " <> renderFd dst <> " <- " <> renderFd src) :) <$> k)
+  kFdSwap a b (Plan k)           = Plan ((("fd.swap " <> renderFd a <> " " <> renderFd b) :) <$> k)
+  kFdClose fd (Plan k)           = Plan ((("fd.close " <> renderFd fd) :) <$> k)
+  kFdCloseFrom fd (Plan k)       = Plan ((("fd.close " <> renderFd fd <> "..") :) <$> k)
+  kFdHeredoc fd txt (Plan k)     = Plan ((("fd.heredoc " <> renderFd fd <> " " <> renderVal txt) :) <$> k)
 
   kFdLock fd mode nb (Plan k) =
     let mTxt = case mode of LockExclusive -> "exclusive"; LockShared -> "shared"
         nbTxt = if nb then " nonblock=true" else ""
     in Plan ((("fd.lock " <> renderFd fd <> " " <> mTxt <> nbTxt) :) <$> k)
 
-  kFdListenTcp fd (PlanVal host) port backlog (Plan k) =
-    Plan ((("fd.listen_tcp " <> renderFd fd <> " " <> quote (host <> ":" <> T.pack (show port)) <> " backlog=" <> T.pack (show backlog)) :) <$> k)
+  kFdListenTcp fd host port backlog (Plan k) =
+    Plan ((("fd.listen_tcp " <> renderFd fd <> " host=" <> renderVal host <> " port=" <> T.pack (show port) <> " backlog=" <> T.pack (show backlog)) :) <$> k)
 
-  kFdListenUnix fd (PlanVal path) backlog (Plan k) =
-    Plan ((("fd.listen_unix " <> renderFd fd <> " " <> quote path <> " backlog=" <> T.pack (show backlog)) :) <$> k)
+  kFdListenUnix fd path backlog (Plan k) =
+    Plan ((("fd.listen_unix " <> renderFd fd <> " " <> renderVal path <> " backlog=" <> T.pack (show backlog)) :) <$> k)
 
   kNoNewPrivs (Plan k) = Plan (("sec.no_new_privs" :) <$> k)
 
@@ -141,8 +303,8 @@ instance KlineOpen Plan where
   kRlimit lims (Plan k) =
     Plan ((("sec.rlimit " <> T.unwords (map renderLim lims)) :) <$> k)
 
-  kUidGid (PlanVal u) (PlanVal g) (Plan k) =
-    Plan ((("sec.uidgid user=" <> quote u <> " group=" <> quote g) :) <$> k)
+  kUidGid u g (Plan k) =
+    Plan ((("sec.uidgid user=" <> renderVal u <> " group=" <> renderVal g) :) <$> k)
 
   kCapDrop keep (Plan k) =
     let kTxt = if null keep then "" else " keep=[" <> T.intercalate ", " (map capName keep) <> "]"
@@ -150,93 +312,93 @@ instance KlineOpen Plan where
 
   kSeccomp spec (Plan k) =
     let sTxt = case spec of
-          SeccompByProfile p          -> "profile=" <> seccompProfileName p
-          SeccompByFile (PlanVal fp)  -> "file=" <> quote fp
+          SeccompByProfile p  -> "profile=" <> seccompProfileName p
+          SeccompByFile fp    -> "file=" <> renderVal fp
     in Plan ((("sec.seccomp " <> sTxt) :) <$> k)
 
   kUnshare nss mapRoot (Plan k) =
     let mrTxt = if mapRoot then "" else " map_root=false"
     in Plan ((("ns.unshare " <> T.unwords (map nsName nss) <> mrTxt) :) <$> k)
 
-  kHostname (PlanVal h) (Plan k) =
-    Plan ((("ns.hostname " <> quote h) :) <$> k)
+  kHostname h (Plan k) =
+    Plan ((("ns.hostname " <> renderVal h) :) <$> k)
 
-  kMountTmpfs (PlanVal target) msz (Plan k) =
+  kMountTmpfs target msz (Plan k) =
     let szTxt = maybe "" (\n -> " size=" <> T.pack (show n)) msz
-    in Plan ((("ns.tmpfs " <> quote target <> szTxt) :) <$> k)
+    in Plan ((("ns.tmpfs " <> renderVal target <> szTxt) :) <$> k)
 
-  kMountBind (PlanVal src) (PlanVal dst) ro (Plan k) =
+  kMountBind src dst ro (Plan k) =
     let op = if ro then "ns.bind_ro " else "ns.bind_rw "
-    in Plan (((op <> quote src <> " " <> quote dst) :) <$> k)
+    in Plan (((op <> renderVal src <> " " <> renderVal dst) :) <$> k)
 
-  kMountSymlink (PlanVal target) (PlanVal linkpath) (Plan k) =
-    Plan ((("ns.symlink " <> quote target <> " " <> quote linkpath) :) <$> k)
+  kMountSymlink target linkpath (Plan k) =
+    Plan ((("ns.symlink " <> renderVal target <> " " <> renderVal linkpath) :) <$> k)
 
-  kPivotRoot (PlanVal newRoot) (Plan k) =
-    Plan ((("ns.pivot_root " <> quote newRoot) :) <$> k)
+  kPivotRoot newRoot (Plan k) =
+    Plan ((("ns.pivot_root " <> renderVal newRoot) :) <$> k)
 
-  kMountRemountRo (PlanVal target) (Plan k) =
-    Plan ((("ns.remount_ro " <> quote target) :) <$> k)
+  kMountRemountRo target (Plan k) =
+    Plan ((("ns.remount_ro " <> renderVal target) :) <$> k)
 
   kPdeathsig sig (Plan k) =
     Plan ((("proc.pdeathsig " <> sigName sig) :) <$> k)
 
   kSubreaper (Plan k) = Plan (("proc.subreaper" :) <$> k)
 
-  kCgroupEnter (PlanVal dir) (Plan k) =
-    Plan ((("proc.cgroup " <> quote dir) :) <$> k)
+  kCgroupEnter dir (Plan k) =
+    Plan ((("proc.cgroup " <> renderVal dir) :) <$> k)
 
-  kCgroupKill (PlanVal dir) (Plan k) =
-    Plan ((("proc.cgroup_kill " <> quote dir) :) <$> k)
+  kCgroupKill dir (Plan k) =
+    Plan ((("proc.cgroup_kill " <> renderVal dir) :) <$> k)
 
   kEnvGet name mdef doTake k = Plan $ do
-    v <- freshSym "v"
-    rest <- unPlan (k (PlanVal v))
+    v <- freshName "v"
+    rest <- unPlan (k (PlanVal (PVVar v)))
     let op = if doTake then "env.take " else "env.get "
-        defTxt = maybe "" (\(PlanVal d) -> " default=" <> quote d) mdef
-    pure (("let " <> v <> " = " <> op <> name <> defTxt) : rest)
+        defTxt = maybe "" (\d -> " default=" <> renderVal d) mdef
+    pure (("let { " <> v <> " = " <> op <> name <> defTxt <> " }") : rest)
 
   kCapture (Plan sub) opts k = Plan $ do
-    v <- freshSym "v"
+    v <- freshName "v"
     subLs <- sub
-    rest <- unPlan (k (PlanVal v))
+    rest <- unPlan (k (PlanVal (PVVar v)))
     let optTxt =
           (if not (capChomp opts) then " no_chomp=true" else "")
             <> (if capAllowFail opts then " allow_fail=true" else "")
     pure $
-      ("let " <> v <> " = capture" <> optTxt <> " {")
+      ("let { " <> v <> " = capture" <> optTxt <> " {")
         : indent subLs
-        ++ ["}"]
+        ++ ["} }"]
         ++ rest
 
   kReadStdin chomp k = Plan $ do
-    v <- freshSym "v"
-    rest <- unPlan (k (PlanVal v))
+    v <- freshName "v"
+    rest <- unPlan (k (PlanVal (PVVar v)))
     let optTxt = if chomp then "" else " no_chomp=true"
-    pure (("let " <> v <> " = stdin.read" <> optTxt) : rest)
+    pure (("let { " <> v <> " = stdin.read" <> optTxt <> " }") : rest)
 
-  kGlob (PlanVal pat) allowEmpty k = Plan $ do
-    lv <- freshListSym "l"
-    rest <- unPlan (k (PlanList lv))
+  kGlob pat allowEmpty k = Plan $ do
+    lv <- freshName "l"
+    rest <- unPlan (k (PlanList (PLVar lv)))
     let optTxt = if allowEmpty then " allow_empty=true" else ""
-    pure (("let " <> lv <> " = fs.glob " <> quote pat <> optTxt) : rest)
+    pure (("let { " <> lv <> " = fs.glob " <> renderVal pat <> optTxt <> " }") : rest)
 
-  kSplit (PlanVal delim) (PlanVal val) k = Plan $ do
-    lv <- freshListSym "l"
-    rest <- unPlan (k (PlanList lv))
-    pure (("let " <> lv <> " = str.split " <> quote delim <> " " <> quote val) : rest)
+  kSplit delim val k = Plan $ do
+    lv <- freshName "l"
+    rest <- unPlan (k (PlanList (PLVar lv)))
+    pure (("let { " <> lv <> " = str.split " <> renderVal delim <> " " <> renderVal val <> " }") : rest)
 
   kCwd k = Plan $ do
-    v <- freshSym "v"
-    rest <- unPlan (k (PlanVal v))
-    pure (("let " <> v <> " = fs.cwd") : rest)
+    v <- freshName "v"
+    rest <- unPlan (k (PlanVal (PVVar v)))
+    pure (("let { " <> v <> " = fs.cwd }") : rest)
 
   kPid k = Plan $ do
-    v <- freshSym "v"
-    rest <- unPlan (k (PlanVal v))
-    pure (("let " <> v <> " = proc.pid") : rest)
+    v <- freshName "v"
+    rest <- unPlan (k (PlanVal (PVVar v)))
+    pure (("let { " <> v <> " = proc.pid }") : rest)
 
-  kArgs k = Plan (unPlan (k (PlanList "@args")))
+  kArgs k = Plan (unPlan (k (PlanList (PLVar "args"))))
 
   kGuard neg (Plan sub) (Plan k) = Plan $ do
     subLs <- sub
@@ -245,87 +407,86 @@ instance KlineOpen Plan where
     pure (hdr : indent subLs ++ ["}"] ++ rest)
 
   kTry (Plan sub) k = Plan $ do
-    v <- freshSym "rc"
+    v <- freshName "rc"
     subLs <- sub
-    rest <- unPlan (k (PlanVal v))
+    rest <- unPlan (k (PlanVal (PVVar v)))
     pure (("try " <> v <> " = {") : indent subLs ++ ["}"] ++ rest)
 
   kBranch cond (Plan thn) (Plan els) k = Plan $ do
-    v <- freshSym "rc"
-    cTxt <- renderCond cond
+    v <- freshName "rc"
+    cLs <- renderCondLines cond
     thnLs <- thn
     elsLs <- els
-    rest <- unPlan (k (PlanVal v))
-    pure $
-      ("if " <> cTxt <> " {")
-        : indent thnLs
-        ++ ["} else {"]
-        ++ indent elsLs
-        ++ ["}"]
-        ++ rest
+    rest <- unPlan (k (PlanVal (PVVar v)))
+    let ifBlock =
+          attachHeader "if " cLs " {"
+            ++ indent thnLs
+            ++ ["} else {"]
+            ++ indent elsLs
+            ++ ["}"]
+    pure (("try " <> v <> " = {") : indent ifBlock ++ ["}"] ++ rest)
 
   kSplice cond thn els k = Plan $ do
-    cTxt <- renderCond cond
+    cLs <- renderCondLines cond
     thnLs <- unPlan (thn (Plan (pure [])))
     elsLs <- unPlan (els (Plan (pure [])))
     rest <- unPlan k
     pure $
-      ("splice " <> cTxt <> " {")
-        : indent thnLs
+      attachHeader "splice " cLs " {"
+        ++ indent thnLs
         ++ ["} else {"]
         ++ indent elsLs
         ++ ["}"]
         ++ rest
 
-  kMatch (PlanVal scrut) arms (Plan def) k = Plan $ do
-    v <- freshSym "rc"
+  kMatch scrut arms (Plan def) k = Plan $ do
+    v <- freshName "rc"
     armLs <- fmap concat $ mapM (\(ps, Plan b) -> renderMatchArm ps <$> b) arms
     defLs <- def
-    rest <- unPlan (k (PlanVal v))
-    pure $
-      ("match " <> quote scrut <> " {")
-        : indent (armLs ++ renderWildcardArm defLs)
-        ++ ["}"]
-        ++ rest
+    rest <- unPlan (k (PlanVal (PVVar v)))
+    let matchBlock =
+          ("match " <> renderVal scrut <> " {")
+            : indent (armLs ++ renderWildcardArm defLs)
+            ++ ["}"]
+    pure (("try " <> v <> " = {") : indent matchBlock ++ ["}"] ++ rest)
 
-  kSpliceMatch (PlanVal scrut) arms def k = Plan $ do
+  kSpliceMatch scrut arms def k = Plan $ do
     armLs <- fmap concat $ mapM (\(ps, f) -> renderMatchArm ps <$> unPlan (f (Plan (pure [])))) arms
     defLs <- unPlan (def (Plan (pure [])))
     rest <- unPlan k
     let tailArm = if null defLs then [] else renderWildcardArm defLs
     pure $
-      ("splice match " <> quote scrut <> " {")
+      ("splice match " <> renderVal scrut <> " {")
         : indent (armLs ++ tailArm)
         ++ ["}"]
         ++ rest
 
   kPipe (Plan prod) k = Plan $ do
-    v <- freshSym "pid"
     prodLs <- prod
-    rest <- unPlan (k (PlanVal v))
-    pure (("pipe (" <> v <> ") {") : indent prodLs ++ ["}"] ++ rest)
+    rest <- unPlan (k (PlanVal (PVLit "")))
+    pure (("pipe {") : indent prodLs ++ ["}"] ++ rest)
 
   kSpawn (Plan sub) k = Plan $ do
-    v <- freshSym "pid"
+    v <- freshName "pid"
     subLs <- sub
-    rest <- unPlan (k (PlanVal v))
+    rest <- unPlan (k (PlanVal (PVVar v)))
     pure (("spawn " <> v <> " = {") : indent subLs ++ ["}"] ++ rest)
 
-  kWait (PlanVal pidTxt) k = Plan $ do
-    v <- freshSym "rc"
-    rest <- unPlan (k (PlanVal v))
-    pure (("wait " <> quote pidTxt <> " -> " <> v) : rest)
+  kWait pidVal k = Plan $ do
+    v <- freshName "rc"
+    rest <- unPlan (k (PlanVal (PVVar v)))
+    pure (("wait " <> v <> " = " <> renderVal pidVal) : rest)
 
-  kEach mJobs (PlanList xs) k = Plan $ do
-    v <- freshSym "item"
-    body <- unPlan (k (PlanVal v))
+  kEach mJobs xs k = Plan $ do
+    v <- freshName "item"
+    body <- unPlan (k (PlanVal (PVVar v)))
     let jTxt = maybe "" (\n -> " jobs=" <> T.pack (show n)) mJobs
-    pure (("each " <> v <> " in " <> xs <> jTxt <> " ->") : indent body)
+    pure (("each " <> v <> " in " <> renderListVal xs <> jTxt) : body)
 
-  kEachLine (PlanVal delim) k = Plan $ do
-    v <- freshSym "line"
-    body <- unPlan (k (PlanVal v))
-    pure (("eachLine " <> v <> " delim=" <> quote delim <> " ->") : indent body)
+  kEachLine delim k = Plan $ do
+    v <- freshName "line"
+    body <- unPlan (k (PlanVal (PVVar v)))
+    pure (("each_line " <> v <> " delim=" <> renderVal delim) : body)
 
   kDefer (Plan cleanup) (Plan k) = Plan $ do
     clLs <- cleanup
@@ -342,16 +503,16 @@ instance KlineOpen Plan where
     rest <- k
     pure (("try_exec {") : indent subLs ++ ["}"] ++ rest)
 
-  kChain (PlanVal prog) args (Plan k) = Plan $ do
+  kChain prog args (Plan k) = Plan $ do
     rest <- k
     let argTxt = renderArgs args
-        line = "chain " <> quote prog <> if T.null argTxt then "" else " " <> argTxt
+        line = "chain " <> renderVal prog <> if T.null argTxt then "" else " " <> argTxt
     pure (line : rest)
 
 instance KlineTerm Plan where
-  kExec (PlanVal prog) args = Plan $
+  kExec prog args = Plan $
     let argTxt = renderArgs args
-    in pure ["exec " <> quote prog <> if T.null argTxt then "" else " " <> argTxt]
+    in pure ["exec " <> renderVal prog <> if T.null argTxt then "" else " " <> argTxt]
 
   kExit code = Plan (pure ["exit " <> T.pack (show code)])
 
@@ -361,21 +522,21 @@ instance KlineTerm Plan where
     pure ("or {" : indent aLs ++ ["} {"] ++ indent bLs ++ ["}"])
 
   kBranchTail cond (Plan thn) (Plan els) = Plan $ do
-    cTxt <- renderCond cond
+    cLs <- renderCondLines cond
     thnLs <- thn
     elsLs <- els
     pure $
-      ("if " <> cTxt <> " {")
-        : indent thnLs
+      attachHeader "if " cLs " {"
+        ++ indent thnLs
         ++ ["} else {"]
         ++ indent elsLs
         ++ ["}"]
 
-  kMatchTail (PlanVal scrut) arms (Plan def) = Plan $ do
+  kMatchTail scrut arms (Plan def) = Plan $ do
     armLs <- fmap concat $ mapM (\(ps, Plan b) -> renderMatchArm ps <$> b) arms
     defLs <- def
     pure $
-      ("match " <> quote scrut <> " {")
+      ("match " <> renderVal scrut <> " {")
         : indent (armLs ++ renderWildcardArm defLs)
         ++ ["}"]
 
