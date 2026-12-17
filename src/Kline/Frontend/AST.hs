@@ -117,6 +117,9 @@ data Stmt
   | StmtHostname !(Located ValExpr)
   | StmtMountTmpfs !(Located ValExpr) !(Maybe Word64)
   | StmtMountBind !(Located ValExpr) !(Located ValExpr) !Bool
+  | StmtMountSymlink !(Located ValExpr) !(Located ValExpr)
+  | StmtPivotRoot !(Located ValExpr)
+  | StmtMountRemountRo !(Located ValExpr)
   | StmtPdeathsig !Sig
   | StmtSubreaper
   | StmtCgroupEnter !(Located ValExpr)

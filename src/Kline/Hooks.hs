@@ -185,9 +185,12 @@ expandStmt stack curFile (Located sp stmt) = case stmt of
   StmtSeccomp _       -> leaf
   StmtUnshare _ _     -> leaf
   StmtHostname _      -> leaf
-  StmtMountTmpfs _ _  -> leaf
-  StmtMountBind {}    -> leaf
-  StmtPdeathsig _     -> leaf
+  StmtMountTmpfs _ _    -> leaf
+  StmtMountBind {}      -> leaf
+  StmtMountSymlink _ _  -> leaf
+  StmtPivotRoot _       -> leaf
+  StmtMountRemountRo _  -> leaf
+  StmtPdeathsig _       -> leaf
   StmtSubreaper       -> leaf
   StmtCgroupEnter _   -> leaf
   StmtCgroupKill _    -> leaf

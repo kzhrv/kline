@@ -46,6 +46,9 @@ module Kline.Algebra
   , mountTmpfs
   , mountBindRo
   , mountBindRw
+  , mountSymlink
+  , pivotRoot
+  , mountRemountRo
   , pdeathsig
   , subreaper
   , cgroupEnter
@@ -137,9 +140,12 @@ class KlineOpen r where
   kSeccomp     :: SeccompSpec (Val r) -> r -> r
   kUnshare     :: [NsKind] -> Bool -> r -> r           -- ^ namespaces, mapRoot?
   kHostname    :: Val r -> r -> r
-  kMountTmpfs  :: Val r -> Maybe Word64 -> r -> r      -- ^ target, optional size bytes
-  kMountBind   :: Val r -> Val r -> Bool -> r -> r     -- ^ src, dst, readonly?
-  kPdeathsig   :: Sig -> r -> r
+  kMountTmpfs     :: Val r -> Maybe Word64 -> r -> r      -- ^ target, optional size bytes
+  kMountBind      :: Val r -> Val r -> Bool -> r -> r     -- ^ src, dst, readonly?
+  kMountSymlink   :: Val r -> Val r -> r -> r             -- ^ target, linkpath
+  kPivotRoot      :: Val r -> r -> r                      -- ^ newRoot
+  kMountRemountRo :: Val r -> r -> r                      -- ^ target
+  kPdeathsig      :: Sig -> r -> r
   kSubreaper   :: r -> r
   kCgroupEnter :: Val r -> r -> r
   kCgroupKill  :: Val r -> r -> r
@@ -297,6 +303,15 @@ mountBindRo src dst = liftOpen (kMountBind src dst True)
 
 mountBindRw :: KlineOpen r => Val r -> Val r -> Kline p r ()
 mountBindRw src dst = liftOpen (kMountBind src dst False)
+
+mountSymlink :: KlineOpen r => Val r -> Val r -> Kline p r ()
+mountSymlink target linkpath = liftOpen (kMountSymlink target linkpath)
+
+pivotRoot :: KlineOpen r => Val r -> Kline p r ()
+pivotRoot newRoot = liftOpen (kPivotRoot newRoot)
+
+mountRemountRo :: KlineOpen r => Val r -> Kline p r ()
+mountRemountRo target = liftOpen (kMountRemountRo target)
 
 pdeathsig :: KlineOpen r => Sig -> Kline p r ()
 pdeathsig sig = liftOpen (kPdeathsig sig)

@@ -151,6 +151,9 @@ data CheckedOpen
   | OHostname !CheckedVal
   | OMountTmpfs !CheckedVal !(Maybe Word64)
   | OMountBind !CheckedVal !CheckedVal !Bool
+  | OMountSymlink !CheckedVal !CheckedVal
+  | OPivotRoot !CheckedVal
+  | OMountRemountRo !CheckedVal
   | OPdeathsig !Sig
   | OSubreaper
   | OCgroupEnter !CheckedVal
@@ -558,6 +561,28 @@ checkOneOpen sp env = \case
            cs <- checkVal env src
            cd <- checkVal env dst
            Right ([OMountBind cs cd ro], env)
+
+  StmtMountSymlink tgt lnk ->
+    if not (secHasMountNs (ceSec env))
+      then Left (Diag sp "typestate error: 'ns.symlink' requires 'ns.unshare ... mount' first")
+      else do
+        ct <- checkVal env tgt
+        cl <- checkVal env lnk
+        Right ([OMountSymlink ct cl], env)
+
+  StmtPivotRoot nr ->
+    if not (secHasMountNs (ceSec env))
+      then Left (Diag sp "typestate error: 'ns.pivot_root' requires 'ns.unshare ... mount' first")
+      else do
+        cn <- checkVal env nr
+        Right ([OPivotRoot cn], env)
+
+  StmtMountRemountRo tgt ->
+    if not (secHasMountNs (ceSec env))
+      then Left (Diag sp "typestate error: 'ns.remount_ro' requires 'ns.unshare ... mount' first")
+      else do
+        ct <- checkVal env tgt
+        Right ([OMountRemountRo ct], env)
 
   StmtMeta _    -> Left (Diag sp "'meta' blocks must appear at the top level of a script")
   StmtEntry _ _ -> Left (Diag sp "'entry' blocks must appear at the top level of a script")

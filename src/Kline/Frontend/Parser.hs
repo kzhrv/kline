@@ -194,6 +194,9 @@ parseStmt = do
       "ns.tmpfs"         -> parseMountTmpfs
       "ns.bind_ro"       -> parseMountBind True
       "ns.bind_rw"       -> parseMountBind False
+      "ns.symlink"       -> parseMountSymlink
+      "ns.pivot_root"    -> parsePivotRoot
+      "ns.remount_ro"    -> parseMountRemountRo
       "proc.pdeathsig"   -> parsePdeathsig
       "proc.subreaper"   -> parseSubreaper
       "proc.cgroup"      -> parseCgroupEnter
@@ -740,6 +743,25 @@ parseMountBind ro = do
   src <- parseValExpr
   dst <- parseValExpr
   pure (Located sp (StmtMountBind src dst ro))
+
+parseMountSymlink :: P (Located Stmt)
+parseMountSymlink = do
+  sp <- locSpan <$> next
+  tgt <- parseValExpr
+  lnk <- parseValExpr
+  pure (Located sp (StmtMountSymlink tgt lnk))
+
+parsePivotRoot :: P (Located Stmt)
+parsePivotRoot = do
+  sp <- locSpan <$> next
+  nr <- parseValExpr
+  pure (Located sp (StmtPivotRoot nr))
+
+parseMountRemountRo :: P (Located Stmt)
+parseMountRemountRo = do
+  sp <- locSpan <$> next
+  tgt <- parseValExpr
+  pure (Located sp (StmtMountRemountRo tgt))
 
 parseCgroupEnter :: P (Located Stmt)
 parseCgroupEnter = do

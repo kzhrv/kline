@@ -94,6 +94,9 @@ lowerOpenSeq env (op : rest) k = case op of
   OHostname h         -> setHostname (lowerVal env h) >> lowerOpenSeq env rest k
   OMountTmpfs t msz   -> mountTmpfs (lowerVal env t) msz >> lowerOpenSeq env rest k
   OMountBind s d ro   -> (if ro then mountBindRo else mountBindRw) (lowerVal env s) (lowerVal env d) >> lowerOpenSeq env rest k
+  OMountSymlink t l   -> mountSymlink (lowerVal env t) (lowerVal env l) >> lowerOpenSeq env rest k
+  OPivotRoot nr       -> pivotRoot (lowerVal env nr) >> lowerOpenSeq env rest k
+  OMountRemountRo t   -> mountRemountRo (lowerVal env t) >> lowerOpenSeq env rest k
   OPdeathsig sig      -> pdeathsig sig >> lowerOpenSeq env rest k
   OSubreaper          -> subreaper >> lowerOpenSeq env rest k
   OCgroupEnter d      -> cgroupEnter (lowerVal env d) >> lowerOpenSeq env rest k

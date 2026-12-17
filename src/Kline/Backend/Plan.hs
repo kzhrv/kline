@@ -169,6 +169,15 @@ instance KlineOpen Plan where
     let op = if ro then "ns.bind_ro " else "ns.bind_rw "
     in Plan (((op <> quote src <> " " <> quote dst) :) <$> k)
 
+  kMountSymlink (PlanVal target) (PlanVal linkpath) (Plan k) =
+    Plan ((("ns.symlink " <> quote target <> " " <> quote linkpath) :) <$> k)
+
+  kPivotRoot (PlanVal newRoot) (Plan k) =
+    Plan ((("ns.pivot_root " <> quote newRoot) :) <$> k)
+
+  kMountRemountRo (PlanVal target) (Plan k) =
+    Plan ((("ns.remount_ro " <> quote target) :) <$> k)
+
   kPdeathsig sig (Plan k) =
     Plan ((("proc.pdeathsig " <> sigName sig) :) <$> k)
 

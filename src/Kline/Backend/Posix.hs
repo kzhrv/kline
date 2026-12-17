@@ -132,6 +132,15 @@ foreign import ccall unsafe "kline_mount_tmpfs"
 foreign import ccall unsafe "kline_mount_bind"
   c_mount_bind :: CString -> CString -> CInt -> IO CInt
 
+foreign import ccall unsafe "kline_mount_symlink"
+  c_mount_symlink :: CString -> CString -> IO CInt
+
+foreign import ccall unsafe "kline_pivot_root"
+  c_pivot_root :: CString -> IO CInt
+
+foreign import ccall unsafe "kline_mount_remount_ro"
+  c_mount_remount_ro :: CString -> IO CInt
+
 foreign import ccall unsafe "kline_seccomp_profile"
   c_seccomp_profile :: CInt -> IO CInt
 
@@ -605,6 +614,20 @@ instance KlineOpen Posix where
     withCString (T.unpack src) $ \csrc ->
       withCString (T.unpack dst) $ \cdst ->
         checkC (if ro then "ns.bind_ro" else "ns.bind_rw") (c_mount_bind csrc cdst (if ro then 1 else 0))
+    k ctx
+
+  kMountSymlink (PosixVal target) (PosixVal linkpath) (Posix k) = Posix $ \ctx -> do
+    withCString (T.unpack target) $ \ctgt ->
+      withCString (T.unpack linkpath) $ \clnk ->
+        checkC "ns.symlink" (c_mount_symlink ctgt clnk)
+    k ctx
+
+  kPivotRoot (PosixVal newRoot) (Posix k) = Posix $ \ctx -> do
+    withCString (T.unpack newRoot) (checkC "ns.pivot_root" . c_pivot_root)
+    k ctx
+
+  kMountRemountRo (PosixVal target) (Posix k) = Posix $ \ctx -> do
+    withCString (T.unpack target) (checkC "ns.remount_ro" . c_mount_remount_ro)
     k ctx
 
   kPdeathsig sig (Posix k) = Posix $ \ctx -> do

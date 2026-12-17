@@ -36,6 +36,9 @@ type SimHandler = [Text] -> MockOS -> (Int, Text, MockOS)
 data SimMount
   = SimTmpfs !Text !(Maybe Word64)
   | SimBind !Text !Text !Bool -- ^ src, dst, readonly?
+  | SimSymlink !Text !Text    -- ^ target, linkpath
+  | SimPivotRoot !Text        -- ^ newRoot
+  | SimRemountRo !Text        -- ^ target
   deriving (Eq, Show)
 
 data MockOS = MockOS
@@ -373,7 +376,10 @@ instance KlineOpen Sim where
     let srcPfx = ensureSlash src
         dstPfx = ensureSlash dst
     modify' $ \s ->
-      let mapped = Map.fromList
+      let mapped = Map.fromList $
+            [ (dst, content)
+            | Just content <- [Map.lookup src (simFiles s)]
+            ] ++
             [ (dstPfx <> T.drop (T.length srcPfx) p, content)
             | (p, content) <- Map.toList (simFiles s)
             , T.isPrefixOf srcPfx p
@@ -382,6 +388,29 @@ instance KlineOpen Sim where
         { simMounts = simMounts s ++ [SimBind src dst ro]
         , simFiles  = Map.union mapped (simFiles s)
         }
+    k
+
+  kMountSymlink (SimVal target) (SimVal linkpath) (Sim k) = Sim $ do
+    modify' (\s -> s { simMounts = simMounts s ++ [SimSymlink target linkpath] })
+    k
+
+  kPivotRoot (SimVal newRoot) (Sim k) = Sim $ do
+    let rootPfx = ensureSlash newRoot
+    modify' $ \s ->
+      let rerooted = Map.fromList
+            [ ("/" <> T.drop (T.length rootPfx) p, content)
+            | (p, content) <- Map.toList (simFiles s)
+            , T.isPrefixOf rootPfx p
+            ]
+      in s
+        { simCwd    = "/"
+        , simMounts = simMounts s ++ [SimPivotRoot newRoot]
+        , simFiles  = rerooted
+        }
+    k
+
+  kMountRemountRo (SimVal target) (Sim k) = Sim $ do
+    modify' (\s -> s { simMounts = simMounts s ++ [SimRemountRo target] })
     k
 
   kPdeathsig sig (Sim k) = Sim $ do

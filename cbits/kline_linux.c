@@ -697,7 +697,88 @@ int kline_unshare(uint32_t ns_mask, int map_root) {
   return 0;
 }
 
+static int kline_mkdir_p(const char *path, mode_t mode) {
+  if (!path || path[0] == '\0') {
+    errno = EINVAL;
+    return -1;
+  }
+  size_t len = strlen(path);
+  char *buf = malloc(len + 1);
+  if (!buf) {
+    errno = ENOMEM;
+    return -1;
+  }
+  memcpy(buf, path, len + 1);
+  while (len > 1 && buf[len - 1] == '/') {
+    buf[--len] = '\0';
+  }
+  for (char *p = buf + 1; *p != '\0'; p++) {
+    if (*p == '/') {
+      *p = '\0';
+      if (mkdir(buf, mode) < 0 && errno != EEXIST) {
+        int saved = errno;
+        free(buf);
+        errno = saved;
+        return -1;
+      }
+      *p = '/';
+    }
+  }
+  if (mkdir(buf, mode) < 0 && errno != EEXIST) {
+    int saved = errno;
+    free(buf);
+    errno = saved;
+    return -1;
+  }
+  free(buf);
+  return 0;
+}
+
+static int kline_ensure_parent_dir(const char *path, mode_t mode) {
+  if (!path || path[0] == '\0') {
+    errno = EINVAL;
+    return -1;
+  }
+  const char *slash = strrchr(path, '/');
+  if (!slash || slash == path) return 0;
+  size_t plen = (size_t)(slash - path);
+  char *parent = malloc(plen + 1);
+  if (!parent) {
+    errno = ENOMEM;
+    return -1;
+  }
+  memcpy(parent, path, plen);
+  parent[plen] = '\0';
+  int rc = kline_mkdir_p(parent, mode);
+  int saved = errno;
+  free(parent);
+  if (rc < 0) errno = saved;
+  return rc;
+}
+
+static unsigned long kline_locked_mount_flags(const char *path) {
+  unsigned long extra = 0;
+  struct statvfs vfs;
+  if (statvfs(path, &vfs) == 0) {
+    if (vfs.f_flag & ST_NOSUID)     extra |= MS_NOSUID;
+    if (vfs.f_flag & ST_NODEV)      extra |= MS_NODEV;
+    if (vfs.f_flag & ST_NOEXEC)     extra |= MS_NOEXEC;
+    if (vfs.f_flag & ST_NOATIME)    extra |= MS_NOATIME;
+    if (vfs.f_flag & ST_NODIRATIME) extra |= MS_NODIRATIME;
+    if (vfs.f_flag & ST_RELATIME)   extra |= MS_RELATIME;
+  }
+  return extra;
+}
+
 int kline_mount_tmpfs(const char *target, uint64_t size_bytes) {
+  struct stat st;
+  if (stat(target, &st) < 0) {
+    if (errno == ENOENT) {
+      if (kline_mkdir_p(target, 0755) < 0) return -1;
+    } else {
+      return -1;
+    }
+  }
   char opts[128];
   if (size_bytes > 0) {
     snprintf(opts, sizeof(opts), "mode=0755,size=%llu", (unsigned long long)size_bytes);
@@ -708,26 +789,86 @@ int kline_mount_tmpfs(const char *target, uint64_t size_bytes) {
 }
 
 int kline_mount_bind(const char *src, const char *dst, int readonly) {
-  if (mount(src, dst, NULL, MS_BIND | MS_REC, NULL) < 0) {
+  struct stat src_st;
+  if (stat(src, &src_st) < 0) {
+    return -1;
+  }
+  int src_is_dir = S_ISDIR(src_st.st_mode);
+
+  struct stat dst_st;
+  if (lstat(dst, &dst_st) < 0) {
+    if (errno != ENOENT) return -1;
+    if (src_is_dir) {
+      if (kline_mkdir_p(dst, 0755) < 0) return -1;
+    } else {
+      if (kline_ensure_parent_dir(dst, 0755) < 0) return -1;
+      int fd = open(dst, O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
+      if (fd < 0 && errno != EEXIST) return -1;
+      if (fd >= 0) close(fd);
+    }
+  }
+
+  unsigned long bind_flags = src_is_dir ? (MS_BIND | MS_REC) : MS_BIND;
+  if (mount(src, dst, NULL, bind_flags, NULL) < 0) {
     return -1;
   }
   if (readonly) {
     /* Preserve locked mount flags inside unprivileged user namespaces. */
-    unsigned long extra = 0;
-    struct statvfs vfs;
-    if (statvfs(dst, &vfs) == 0) {
-      if (vfs.f_flag & ST_NOSUID)     extra |= MS_NOSUID;
-      if (vfs.f_flag & ST_NODEV)      extra |= MS_NODEV;
-      if (vfs.f_flag & ST_NOEXEC)     extra |= MS_NOEXEC;
-      if (vfs.f_flag & ST_NOATIME)    extra |= MS_NOATIME;
-      if (vfs.f_flag & ST_NODIRATIME) extra |= MS_NODIRATIME;
-      if (vfs.f_flag & ST_RELATIME)   extra |= MS_RELATIME;
-    }
+    unsigned long extra = kline_locked_mount_flags(dst);
     if (mount(NULL, dst, NULL, MS_BIND | MS_REMOUNT | MS_RDONLY | extra, NULL) < 0) {
       return -1;
     }
   }
   return 0;
+}
+
+int kline_mount_symlink(const char *target, const char *linkpath) {
+  if (!target || !linkpath || target[0] == '\0' || linkpath[0] == '\0') {
+    errno = EINVAL;
+    return -1;
+  }
+  if (kline_ensure_parent_dir(linkpath, 0755) < 0) {
+    return -1;
+  }
+  if (symlink(target, linkpath) == 0) {
+    return 0;
+  }
+  if (errno == EEXIST) {
+    char existing[4096];
+    ssize_t n = readlink(linkpath, existing, sizeof(existing) - 1);
+    if (n >= 0) {
+      existing[n] = '\0';
+      if (strcmp(existing, target) == 0) {
+        return 0;
+      }
+    }
+    errno = EEXIST;
+  }
+  return -1;
+}
+
+int kline_pivot_root(const char *new_root) {
+  if (!new_root || new_root[0] == '\0') {
+    errno = EINVAL;
+    return -1;
+  }
+  if (chdir(new_root) < 0) return -1;
+  if (syscall(SYS_pivot_root, ".", ".") < 0) return -1;
+  if (umount2(".", MNT_DETACH) < 0) return -1;
+  if (chdir("/") < 0) return -1;
+  return 0;
+}
+
+int kline_mount_remount_ro(const char *target) {
+  if (!target || target[0] == '\0') {
+    errno = EINVAL;
+    return -1;
+  }
+  unsigned long extra = kline_locked_mount_flags(target);
+  if (mount(NULL, target, NULL, MS_BIND | MS_REMOUNT | MS_RDONLY | extra, NULL) == 0) {
+    return 0;
+  }
+  return mount(NULL, target, NULL, MS_REMOUNT | MS_RDONLY | extra, NULL);
 }
 
 int kline_sethostname(const char *name) {

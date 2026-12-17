@@ -1238,6 +1238,114 @@ testIncludeAndHooks = do
   removeDirectoryRecursive tmpDir
   pure [rIncOk, rIncCycle, rIncPhase, rBadEnvHook, rBadMode, rHooksDir, rPreFail, rMissingDir]
 
+testPivotRootAndMounts :: IO [TestResult]
+testPivotRootAndMounts = do
+  -- 1. Typestate errors: ns.symlink, ns.pivot_root, ns.remount_ro require ns.unshare ... mount
+  let badSym = parseScript "<bad-sym>" "ns.symlink usr/bin /mnt/bin\nexit 0\n" >>= checkScript
+      badPiv = parseScript "<bad-piv>" "ns.pivot_root /mnt\nexit 0\n" >>= checkScript
+      badRo  = parseScript "<bad-ro>"  "ns.remount_ro /\nexit 0\n" >>= checkScript
+      isTypestateErr (Left d) = T.isInfixOf "requires 'ns.unshare ... mount'" (formatDiag d)
+      isTypestateErr (Right _) = False
+  rTypestate <- assertEq "typestate rejects ns.symlink, ns.pivot_root, and ns.remount_ro without mount namespace"
+    (True, True, True)
+    (isTypestateErr badSym, isTypestateErr badPiv, isTypestateErr badRo)
+
+  -- 2. Plan & Sim verification of pivot_root re-rooting simFiles + dropping host paths
+  let simSrc = T.unlines
+        [ "ns.unshare user mount map_root=false"
+        , "ns.tmpfs /mnt size=64MiB"
+        , "ns.bind_ro /allowed /mnt/allowed"
+        , "ns.symlink usr/bin /mnt/bin"
+        , "ns.pivot_root /mnt"
+        , "ns.remount_ro /"
+        , "exit 0"
+        ]
+  rPlanSim <- case parseScript "<piv-sim>" simSrc >>= checkScript of
+    Left d -> pure (Fail "pivot_root Plan/Sim parse" (T.unpack (formatDiag d)))
+    Right checked -> do
+      let planTxt = renderPlan (lowerScript checked)
+          os0 = defaultMockOS
+            { simFiles = Map.fromList
+                [ ("/allowed/ok.txt", "ok")
+                , ("/home/secret.txt", "secret")
+                ]
+            }
+          (rc, os1) = runSim os0 (lowerScript checked)
+      assertEq "pivot_root Plan & Sim re-root simFiles and drop host files outside newRoot"
+        ( 0
+        , True
+        , Just "ok"
+        , Nothing
+        , True
+        )
+        ( rc
+        , T.isInfixOf "ns.symlink usr/bin /mnt/bin" planTxt
+            && T.isInfixOf "ns.pivot_root /mnt" planTxt
+            && T.isInfixOf "ns.remount_ro /" planTxt
+        , Map.lookup "/allowed/ok.txt" (simFiles os1)
+        , Map.lookup "/home/secret.txt" (simFiles os1)
+        , SimSymlink "usr/bin" "/mnt/bin" `elem` simMounts os1
+            && SimPivotRoot "/mnt" `elem` simMounts os1
+            && SimRemountRo "/" `elem` simMounts os1
+        )
+
+  -- 3. Live Linux rootless pivot_root + auto-mkdir/file bind + symlink + remount_ro!
+  p <- getProcessID
+  let tmp        = "/tmp/kline-piv-" <> show p
+      allowedDir = tmp </> "allowed"
+      secretDir  = tmp </> "secret"
+      outDir     = tmp </> "out"
+  createDirectoryIfMissing True allowedDir
+  createDirectoryIfMissing True secretDir
+  createDirectoryIfMissing True outDir
+  writeFile (allowedDir </> "ok.txt") "hello-pivot"
+  writeFile (secretDir </> "nope.txt") "host-secret"
+
+  let liveSrc = T.unlines
+        [ "ns.unshare user mount uts map_root=false"
+        , "ns.hostname kline-pivot"
+        , "ns.tmpfs /mnt size=64MiB"
+        , "ns.bind_ro /usr /mnt/usr"
+        , "ns.symlink usr/bin /mnt/bin"
+        , "ns.symlink usr/bin /mnt/sbin"
+        , "ns.symlink usr/lib /mnt/lib"
+        , "ns.symlink usr/lib /mnt/lib64"
+        , "ns.tmpfs /mnt/dev size=4MiB"
+        , "ns.bind_rw /dev/null /mnt/dev/null"
+        , "ns.bind_ro \"" <> T.pack allowedDir <> "\" /mnt/allowed"
+        , "ns.bind_rw \"" <> T.pack outDir <> "\" /mnt/out"
+        , "ns.pivot_root /mnt"
+        , "ns.remount_ro /"
+        , "/bin/sh -c '"
+            <> "OK=$(cat /allowed/ok.txt) ; "
+            <> "if [ -e \"" <> T.pack (secretDir </> "nope.txt") <> "\" ] || [ -d /home ]; then HIDE=LEAK; else HIDE=ENOENT; fi ; "
+            <> "if echo x > /allowed/t 2>/dev/null; then RO_DIR=LEAK; else RO_DIR=EROFS; fi ; "
+            <> "if echo x > /stray 2>/dev/null; then RO_ROOT=LEAK; else RO_ROOT=EROFS; fi ; "
+            <> "echo devnull > /dev/null ; "
+            <> "printf \"%s|%s|%s|%s|%s\" \"$(hostname)\" \"$OK\" \"$HIDE\" \"$RO_DIR\" \"$RO_ROOT\" > /out/res.txt'"
+        ]
+  rLive <- case parseScript "<piv-live>" liveSrc >>= checkScript of
+    Left d -> pure (Fail "pivot_root live parse" (T.unpack (formatDiag d)))
+    Right checked -> do
+      hFlush stdout
+      hFlush stderr
+      cpid <- forkProcess $ do
+        c <- runPosix [] (lowerScript checked)
+        exitImmediately (if c == 0 then ExitSuccess else ExitFailure c)
+      mstat <- getProcessStatus True False cpid
+      let rc :: Int
+          rc = case mstat of
+            Just (Exited ExitSuccess)     -> 0
+            Just (Exited (ExitFailure c)) -> c
+            _                             -> 111
+      got <- if rc == 0 then readFile (outDir </> "res.txt") else pure ""
+      assertEq "live Linux rootless pivot_root: host /home & secret are ENOENT, / and bind_ro are EROFS, /dev/null works"
+        (0, "kline-pivot|hello-pivot|ENOENT|EROFS|EROFS")
+        (rc, got)
+
+  removeDirectoryRecursive tmp
+  pure [rTypestate, rPlanSim, rLive]
+
 -- ---------------------------------------------------------------------------
 -- Main
 
@@ -1258,6 +1366,7 @@ main = do
     , testMountsAndTypestate
     , testMetaAndMultiEntry
     , testIncludeAndHooks
+    , testPivotRootAndMounts
     ]
   let failures = [ (n, m) | Fail n m <- results ]
       passed   = length [ () | Pass _ <- results ]
