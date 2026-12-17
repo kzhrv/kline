@@ -9,23 +9,25 @@
 module Kline.Backend.Posix
   ( Posix (..)
   , PosixCtx (..)
+  , AuditEvent (..)
   , runPosix
+  , runPosixAudited
   , matchGlob
   ) where
 
-import Control.Exception (Exception, IOException, SomeException, catch, throwIO, try)
+import Control.Exception (Exception, IOException, SomeException, catch, finally, throwIO, try)
 import Control.Monad (forM_, void, when)
 import Data.Bits ((.|.))
 import Data.ByteString qualified as BS
 import Data.ByteString.Unsafe (unsafeUseAsCStringLen)
-import Data.List (sort)
-import Data.Maybe (catMaybes)
+import Data.List (nub, sort)
+import Data.Maybe (catMaybes, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Word (Word16, Word32, Word64)
-import Foreign.C.Error (eINVAL, errnoToIOError, getErrno)
+import Foreign.C.Error (eINVAL, eNOSYS, errnoToIOError, getErrno)
 import Foreign.C.String (CString, withCString)
 import Foreign.C.Types (CInt (..), CSize (..), CUInt (..))
 import Foreign.Marshal.Alloc (alloca)
@@ -36,7 +38,7 @@ import Foreign.Storable (peek)
 import System.Directory (doesDirectoryExist, listDirectory)
 import System.Exit (ExitCode (..))
 import System.FilePath (splitDirectories, (</>))
-import System.IO (hClose, hFlush, hPutStrLn, stderr, stdout)
+import System.IO (SeekMode (AbsoluteSeek), hClose, hFlush, hPutStrLn, stderr, stdout)
 import System.IO.Error (isDoesNotExistError)
 import System.Posix.Directory (changeWorkingDirectory, getWorkingDirectory)
 import System.Posix.Env (clearEnv, getEnv, setEnv, unsetEnv)
@@ -49,6 +51,7 @@ import System.Posix.IO
   , defaultFileFlags
   , dup
   , dupTo
+  , fdSeek
   , fdToHandle
   , openFd
   , setFdOption
@@ -144,6 +147,21 @@ foreign import ccall unsafe "kline_mount_remount_ro"
 foreign import ccall unsafe "kline_seccomp_profile"
   c_seccomp_profile :: CInt -> IO CInt
 
+foreign import ccall unsafe "kline_seccomp_profile_unotify"
+  c_seccomp_profile_unotify :: CInt -> CInt -> IO CInt
+
+foreign import ccall unsafe "kline_socketpair_cloexec"
+  c_socketpair_cloexec :: Ptr CInt -> Ptr CInt -> IO CInt
+
+foreign import ccall unsafe "kline_audit_memfd"
+  c_audit_memfd :: IO CInt
+
+foreign import ccall unsafe "kline_send_fd"
+  c_send_fd :: CInt -> CInt -> IO CInt
+
+foreign import ccall safe "kline_wait_pid_audited"
+  c_wait_pid_audited :: CPid -> CInt -> CInt -> Ptr CInt -> IO CInt
+
 foreign import ccall unsafe "kline_seccomp_file"
   c_seccomp_file :: CString -> IO CInt
 
@@ -156,10 +174,19 @@ foreign import ccall unsafe "kline_cgroup_kill"
 -- ---------------------------------------------------------------------------
 -- Context & Error handling
 
+-- | Structured runtime kernel capability denial event captured via
+-- @SECCOMP_FILTER_FLAG_NEW_LISTENER@ during 'runPosixAudited'.
+data AuditEvent
+  = AuditSeccomp !Text !Int !Text       -- ^ Syscall name, raw nr, process @comm@
+  | AuditNetConnect !Text !(Maybe Text) -- ^ Process @comm@, target @ip:port@ (or @"ipv4"@/@"ipv6"@)
+  deriving (Eq, Show)
+
 data PosixCtx = PosixCtx
   { posixArgs         :: ![Text]
   , posixChainPrefix  :: ![String]
   , posixExpectedPpid :: !(Maybe ProcessID)
+  , posixAuditSockFd  :: !(Maybe Fd)
+  , posixOfflineNet   :: !Bool
   }
   deriving (Eq, Show)
 
@@ -174,13 +201,84 @@ newtype Posix = Posix { unPosix :: PosixCtx -> IO Int }
 -- | Execute a closed @kline@ program with the given script positional args.
 runPosix :: [Text] -> Closed Posix -> IO Int
 runPosix args (Posix action) =
-  (action (PosixCtx { posixArgs = args, posixChainPrefix = [], posixExpectedPpid = Nothing })
+  (action (PosixCtx { posixArgs = args, posixChainPrefix = [], posixExpectedPpid = Nothing, posixAuditSockFd = Nothing, posixOfflineNet = False })
     `catch` \(ExecFailure prog err) -> do
       hPutStrLn stderr ("kline: exec " <> prog <> ": " <> show err)
       pure (if isDoesNotExistError err then 127 else 126))
     `catch` \(ioErr :: IOException) -> do
       hPutStrLn stderr ("kline: " <> show ioErr)
       pure 111
+
+-- | Execute a closed @kline@ program inside an isolated child while capturing
+-- runtime kernel denials via @seccomp_unotify@ (@SECCOMP_FILTER_FLAG_NEW_LISTENER@):
+-- denied @sec.seccomp@ syscalls and offline @net:none@ IPv4/IPv6 @connect()@
+-- attempts are recorded with zero hot-path overhead and zero enforcement bypass.
+runPosixAudited :: [Text] -> Closed Posix -> IO (Int, [AuditEvent])
+runPosixAudited args (Posix action) = do
+  alloca $ \sv0Ptr ->
+    alloca $ \sv1Ptr -> do
+      spRc <- c_socketpair_cloexec sv0Ptr sv1Ptr
+      if spRc < 0
+        then do
+          c <- runPosix args (Posix (\ctx -> spawnChild (Posix action) ctx >>= waitForPid))
+          pure (c, [])
+        else do
+          sv0 <- peek sv0Ptr
+          sv1 <- peek sv1Ptr
+          audFd <- c_audit_memfd
+          let closeIfOpen f = when (f >= 0) (ignoreIO (closeFd (Fd f)))
+          flushStd
+          parentPid <- getProcessID
+          childPid <- forkProcess $ do
+            closeIfOpen sv0
+            closeIfOpen audFd
+            let ctx0 = PosixCtx
+                  { posixArgs         = args
+                  , posixChainPrefix  = []
+                  , posixExpectedPpid = Just parentPid
+                  , posixAuditSockFd  = Just (Fd sv1)
+                  , posixOfflineNet   = False
+                  }
+            code <-
+              ((action ctx0)
+                `catch` \(ExecFailure prog err) -> do
+                  hPutStrLn stderr ("kline: exec " <> prog <> ": " <> show err)
+                  pure (if isDoesNotExistError err then 127 else 126))
+                `catch` \(someErr :: SomeException) -> do
+                  hPutStrLn stderr ("kline: " <> show someErr)
+                  pure 111
+            flushStd
+            exitIntImmediately code
+          closeIfOpen sv1
+          (do
+              exitCode <- alloca $ \codePtr -> do
+                wrc <- c_wait_pid_audited childPid sv0 audFd codePtr
+                if wrc < 0
+                  then waitForPid childPid
+                  else fromIntegral <$> peek codePtr
+              events <- if audFd < 0
+                then pure []
+                else do
+                  ignoreIO (void (fdSeek (Fd audFd) AbsoluteSeek 0))
+                  bs <- readAllFd (Fd audFd)
+                  pure (nub (parseAuditEvents bs))
+              pure (exitCode, events))
+            `finally` do
+              closeIfOpen sv0
+              when (audFd >= 0) (ignoreIO (closeFd (Fd audFd)))
+
+parseAuditEvents :: BS.ByteString -> [AuditEvent]
+parseAuditEvents bs =
+  mapMaybe parseOne (T.lines (TE.decodeUtf8Lenient bs))
+  where
+    parseOne ln = case T.splitOn "\t" ln of
+      ["seccomp", sname, nrTxt, comm] ->
+        case reads (T.unpack nrTxt) of
+          [(nr, "")] -> Just (AuditSeccomp sname nr comm)
+          _          -> Just (AuditSeccomp sname (-1) comm)
+      ["net", comm, addrTxt] ->
+        Just (AuditNetConnect comm (if T.null addrTxt then Nothing else Just addrTxt))
+      _ -> Nothing
 
 -- ---------------------------------------------------------------------------
 -- Process / FD helpers
@@ -552,7 +650,8 @@ instance KlineOpen Posix where
 
   kLandlock rules (Posix k) = Posix $ \ctx -> do
     applyLandlock rules
-    k ctx
+    let hasNetNone = any (\case KT.LLNetNone -> True; _ -> False) rules
+    k ctx { posixOfflineNet = posixOfflineNet ctx || hasNetNone }
 
   kRlimit lims (Posix k) = Posix $ \ctx -> do
     forM_ lims $ \(kind, val) ->
@@ -573,19 +672,40 @@ instance KlineOpen Posix where
     k ctx
 
   kSeccomp spec (Posix k) = Posix $ \ctx -> do
-    case spec of
-      KT.SeccompByProfile prof ->
+    ctx' <- case (spec, posixAuditSockFd ctx) of
+      (KT.SeccompByProfile prof, Just (Fd sockFd)) -> do
+        let pidC     = KT.seccompProfileToCInt prof
+            auditNet = if posixOfflineNet ctx then 1 else 0
+        nfd <- c_seccomp_profile_unotify pidC auditNet
+        if nfd >= 0
+          then do
+            void (c_send_fd sockFd nfd)
+            ignoreIO (closeFd (Fd nfd))
+            ignoreIO (closeFd (Fd sockFd))
+            pure ctx { posixAuditSockFd = Nothing }
+          else do
+            e <- getErrno
+            if e == eINVAL || e == eNOSYS
+              then do
+                ignoreIO (closeFd (Fd sockFd))
+                checkC "sec.seccomp" (c_seccomp_profile pidC)
+                pure ctx { posixAuditSockFd = Nothing }
+              else throwIO (errnoToIOError "sec.seccomp" e Nothing Nothing)
+      (KT.SeccompByProfile prof, Nothing) -> do
         checkC "sec.seccomp" (c_seccomp_profile (KT.seccompProfileToCInt prof))
-      KT.SeccompByFile (PosixVal path) ->
+        pure ctx
+      (KT.SeccompByFile (PosixVal path), _) -> do
         withCString (T.unpack path) (checkC "sec.seccomp" . c_seccomp_file)
-    k ctx
+        pure ctx
+    k ctx'
 
   kUnshare nss mapRoot (Posix k) = Posix $ \ctx -> do
     let mask = foldl (.|.) 0 (map KT.nsBit nss)
         mr   = if mapRoot then 1 else 0
+        ctx' = ctx { posixOfflineNet = posixOfflineNet ctx || KT.NsNet `elem` nss }
     rc <- c_unshare mask mr
     if rc == 0
-      then k ctx
+      then k ctx'
       else do
         e <- getErrno
         -- Linux returns EINVAL from unshare(CLONE_NEWUSER) if an RTS helper
@@ -597,7 +717,7 @@ instance KlineOpen Posix where
             let child = Posix $ \cctx -> do
                   checkC "ns.unshare" (c_unshare mask mr)
                   k cctx
-            p <- spawnChild child ctx
+            p <- spawnChild child ctx'
             waitForPid p
           else throwIO (errnoToIOError "ns.unshare" e Nothing Nothing)
 

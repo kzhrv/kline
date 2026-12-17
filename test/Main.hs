@@ -13,7 +13,7 @@ import System.Posix.Process (ProcessStatus (..), exitImmediately, forkProcess, g
 import System.Posix.Types (Fd (..))
 import Kline
 import Kline.Backend.Plan (renderModulePlan, renderPlan)
-import Kline.Backend.Posix (runPosix)
+import Kline.Backend.Posix (AuditEvent (..), runPosix, runPosixAudited)
 import Kline.Backend.Sim (MockOS (..), SimMount (..), defaultMockOS, runSim)
 import Kline.Frontend.Check (CheckedModule (..), checkModule, checkScript, selectEntry)
 import Kline.Frontend.Lower (lowerScript)
@@ -1401,6 +1401,55 @@ testPivotRootAndMounts = do
   removeDirectoryRecursive tmp
   pure [rTypestate, rPlanSim, rLive, rRoundTrip, rModulePlan]
 
+testSeccompUnotifyAudit :: IO [TestResult]
+testSeccompUnotifyAudit = do
+  -- 1. Plain audited program WITHOUT seccomp exits cleanly with zero events (no deadlock)
+  (rcPlain, evPlain) <- runPosixAudited [] (closed (exec (lit "true") []))
+  rPlain <- assertEq "runPosixAudited without seccomp exits cleanly with empty audit log"
+    (0, [])
+    (rcPlain, evPlain)
+
+  -- 2. Denied seccomp syscall (io_uring_setup / ptrace) is captured AND still returns EPERM!
+  let secSrc = T.unlines
+        [ "sec.no_new_privs"
+        , "sec.seccomp profile=hardened"
+        , "python3 -c 'import ctypes, errno; libc=ctypes.CDLL(None, use_errno=True); r=libc.syscall(425, 1, 0); assert r == -1 and ctypes.get_errno() == errno.EPERM'"
+        ]
+  rSecAudit <- case parseScript "<sec-audit>" secSrc >>= checkScript of
+    Left d -> pure (Fail "sec-audit parse" (T.unpack (formatDiag d)))
+    Right checked -> do
+      (rc, evs) <- runPosixAudited [] (lowerScript checked)
+      let gotIoUring = any (\case AuditSeccomp s _ _ -> s == "io_uring_setup"; _ -> False) evs
+      assertEq "runPosixAudited captures denied io_uring_setup syscall while still enforcing EPERM"
+        (0, True)
+        (rc, gotIoUring)
+
+  -- 3. Offline NsNet + Landlock net:none + SeccompHardened captures connect() IP:port while still denying!
+  let netSrc = T.unlines
+        [ "ns.unshare user net mount uts map_root=false"
+        , "sec.cap_drop all"
+        , "sec.no_new_privs"
+        , "sec.landlock {"
+        , "  rx /usr"
+        , "  ro /etc"
+        , "  ro /proc"
+        , "  ro /dev"
+        , "  net none"
+        , "}"
+        , "sec.seccomp profile=hardened"
+        , "python3 -c 'import socket; s=socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.connect((\"1.1.1.1\", 443))'"
+        ]
+  rNetAudit <- case parseScript "<net-audit>" netSrc >>= checkScript of
+    Left d -> pure (Fail "net-audit parse" (T.unpack (formatDiag d)))
+    Right checked -> do
+      (rc, evs) <- runPosixAudited [] (lowerScript checked)
+      let gotNet = any (\case AuditNetConnect comm mAddr -> "python" `T.isPrefixOf` comm && mAddr /= Nothing; _ -> False) evs
+      assertTrue "runPosixAudited captures offline net:none connect() attempt with comm & target while still denying"
+        (rc /= 0 && gotNet)
+        ("rc=" <> show rc <> " evs=" <> show evs)
+
+  pure [rPlain, rSecAudit, rNetAudit]
+
 -- ---------------------------------------------------------------------------
 -- Main
 
@@ -1422,6 +1471,7 @@ main = do
     , testMetaAndMultiEntry
     , testIncludeAndHooks
     , testPivotRootAndMounts
+    , testSeccompUnotifyAudit
     ]
   let failures = [ (n, m) | Fail n m <- results ]
       passed   = length [ () | Pass _ <- results ]
