@@ -153,7 +153,12 @@ renderListVal :: ListVal Plan -> Text
 renderListVal (PlanList pl) = case pl of
   PLLit xs -> "[" <> T.intercalate ", " (map renderVal xs) <> "]"
   PLVar nm -> "@" <> nm
-  PLConcat ls -> T.unwords (map (renderListVal . PlanList) ls)
+  PLConcat ls -> "[" <> T.intercalate ", " (concatMap renderConcatElems ls) <> "]"
+  where
+    renderConcatElems = \case
+      PLLit xs    -> map renderVal xs
+      PLVar nm    -> ["@" <> nm]
+      PLConcat ys -> concatMap renderConcatElems ys
 
 renderArgs :: [Arg (Val Plan) (ListVal Plan)] -> Text
 renderArgs = T.unwords . map \case
@@ -462,9 +467,10 @@ instance KlineOpen Plan where
         ++ rest
 
   kPipe (Plan prod) k = Plan $ do
+    v <- freshName "pid"
     prodLs <- prod
-    rest <- unPlan (k (PlanVal (PVLit "")))
-    pure (("pipe {") : indent prodLs ++ ["}"] ++ rest)
+    rest <- unPlan (k (PlanVal (PVVar v)))
+    pure (("pipe " <> v <> " = {") : indent prodLs ++ ["}"] ++ rest)
 
   kSpawn (Plan sub) k = Plan $ do
     v <- freshName "pid"

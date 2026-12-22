@@ -1437,7 +1437,7 @@ testSeccompUnotifyAudit = do
         , "  net none"
         , "}"
         , "sec.seccomp profile=hardened"
-        , "python3 -c 'import socket; s=socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.connect((\"1.1.1.1\", 443))'"
+        , "/usr/bin/python3 -c 'import socket; s=socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.connect((\"1.1.1.1\", 443))'"
         ]
   rNetAudit <- case parseScript "<net-audit>" netSrc >>= checkScript of
     Left d -> pure (Fail "net-audit parse" (T.unpack (formatDiag d)))
@@ -1449,6 +1449,217 @@ testSeccompUnotifyAudit = do
         ("rc=" <> show rc <> " evs=" <> show evs)
 
   pure [rPlain, rSecAudit, rNetAudit]
+
+testHardening :: IO [TestResult]
+testHardening = do
+  p <- getProcessID
+  let tmpDir = "/tmp/kline-harden-" <> show p
+  createDirectoryIfMissing True tmpDir
+
+  let runIso prog = do
+        hFlush stdout
+        hFlush stderr
+        childPid <- forkProcess $ do
+          c <- runPosix [] prog
+          exitImmediately (if c == 0 then ExitSuccess else ExitFailure c)
+        mstat <- getProcessStatus True False childPid
+        pure $ case mstat of
+          Just (Exited ExitSuccess)     -> 0
+          Just (Exited (ExitFailure c)) -> c
+          _                             -> 111
+
+      runKl src = case parseScript "<harden>" src >>= checkScript of
+        Left d  -> pure (Left (formatDiag d))
+        Right c -> Right <$> runIso (lowerScript c)
+
+  -- Point 1: Monotonic rlimit clamping (nofile=unlimited clamps to rlim_max instead of EINVAL)
+  let rlimOut = tmpDir </> "rlim-clamp.txt"
+      rlimSrc = T.unlines
+        [ "sec.rlimit nofile=unlimited"
+        , "sec.rlimit nofile=999999999"
+        , "fd.redir 1 > \"" <> T.pack rlimOut <> "\""
+        , "/bin/sh -c 'printf \"%s|%s\" \"$(ulimit -Sn)\" \"$(ulimit -Hn)\"'"
+        ]
+  rRlimClamp <- runKl rlimSrc >>= \case
+    Right 0 -> do
+      got <- T.pack <$> readFile rlimOut
+      case T.splitOn "|" got of
+        [soft, hard] | not (T.null soft) && soft == hard ->
+          pure (Pass "hardening #1: sec.rlimit monotonically clamps unlimited/excess values without EINVAL")
+        _ -> pure (Fail "hardening #1 rlimit clamp" ("unexpected: " <> show got))
+    other -> pure (Fail "hardening #1 rlimit clamp" (show other))
+
+  -- Point 2: sec.cap_drop keep=[NET_BIND_SERVICE] + sec.uidgid preserves ONLY kept cap in Eff/Prm/Inh/Amb
+  let capKeepOut = tmpDir </> "cap-keep.txt"
+      capKeepSrc = T.unlines
+        [ "ns.unshare user"
+        , "sec.cap_drop all keep=[NET_BIND_SERVICE]"
+        , "sec.uidgid user=0 group=0"
+        , "fd.redir 1 > \"" <> T.pack capKeepOut <> "\""
+        , "/usr/bin/python3 -c 'st={k:v.strip() for l in open(\"/proc/self/status\") if \":\" in l for k,v in [l.split(\":\",1)]}; print(f\"{st[chr(67)+chr(97)+chr(112)+chr(69)+chr(102)+chr(102)]}|{st[chr(67)+chr(97)+chr(112)+chr(65)+chr(109)+chr(98)]}\", end=\"\")'"
+        ]
+  rCapKeep <- runKl capKeepSrc >>= \case
+    Right 0 -> do
+      got <- readFile capKeepOut
+      assertEq "hardening #2: sec.cap_drop keep=[NET_BIND_SERVICE] + sec.uidgid preserves CapEff & CapAmb"
+        "0000000000000400|0000000000000400"
+        got
+    other -> pure (Fail "hardening #2 cap keep across uidgid" (show other))
+
+  -- Point 3: Strengthened security typestate checks & non-false-positives
+  rTypestateChecks <- sequence
+    [ expectCheckFail "hardening #3: rejects ns.tmpfs after sec.seccomp profile=hardened"
+        "ns.unshare user mount\nsec.no_new_privs\nsec.seccomp profile=hardened\nns.tmpfs /work\nexit 0\n"
+        "cannot appear after 'sec.seccomp profile=hardened'"
+    , expectCheckFail "hardening #3: rejects ns.pivot_root when one splice branch applies hardened seccomp"
+        "ns.unshare user mount\nsec.no_new_privs\nsplice \"a\" == \"a\" { sec.seccomp profile=hardened } else { env.set X 1 }\nns.pivot_root /mnt\nexit 0\n"
+        "cannot appear after 'sec.seccomp profile=hardened'"
+    , expectCheckFail "hardening #3: rejects fd.listen_tcp after sec.landlock { net none }"
+        "sec.no_new_privs\nsec.landlock { net none }\nfd.listen_tcp 3 \"127.0.0.1:8080\"\nexit 0\n"
+        "cannot appear after 'sec.landlock { net none }'"
+    , expectCheckFail "hardening #3: rejects ns.tmpfs after sec.cap_drop all"
+        "ns.unshare user mount\nsec.cap_drop all\nns.tmpfs /work\nexit 0\n"
+        "cannot appear after 'sec.cap_drop' without SYS_ADMIN"
+    , expectCheckFail "hardening #3: rejects ns.hostname after sec.cap_drop all"
+        "ns.unshare user uts\nsec.cap_drop all\nns.hostname box\nexit 0\n"
+        "cannot appear after 'sec.cap_drop' without SYS_ADMIN"
+    , expectCheckFail "hardening #3: rejects fd.listen_tcp <1024 after sec.cap_drop all"
+        "sec.cap_drop all\nfd.listen_tcp 3 \"0.0.0.0:80\"\nexit 0\n"
+        "privileged port <1024"
+    , assertTrue "hardening #3: allows sec.uidgid -> ns.unshare user -> sec.cap_drop all"
+        (either (const False) (const True) (parseScript "<ok-userns>" "sec.uidgid 1000 1000\nns.unshare user\nsec.cap_drop all\nexit 0\n" >>= checkScript))
+        "valid userns cap_drop after uidgid was rejected"
+    , assertTrue "hardening #3: allows ns.symlink after sec.seccomp profile=hardened"
+        (either (const False) (const True) (parseScript "<ok-sym>" "ns.unshare user mount\nsec.no_new_privs\nsec.seccomp profile=hardened\nns.symlink usr/bin /mnt/bin\nexit 0\n" >>= checkScript))
+        "valid ns.symlink after seccomp hardened was rejected"
+    , assertTrue "hardening #3: allows fd.listen_tcp when landlock has explicit tcp_bind exception"
+        (either (const False) (const True) (parseScript "<ok-tcp>" "sec.no_new_privs\nsec.landlock { net none; tcp_bind 8080 }\nfd.listen_tcp 3 \"127.0.0.1:8080\"\nexit 0\n" >>= checkScript))
+        "valid fd.listen_tcp with explicit tcp_bind rule was rejected"
+    ]
+
+  -- Point 4a: runPosixAudited survives fd.close 3.. BEFORE sec.seccomp!
+  let audCloseSrc = T.unlines
+        [ "fd.close 3.."
+        , "sec.no_new_privs"
+        , "sec.seccomp profile=hardened"
+        , "/usr/bin/python3 -c 'import ctypes, errno; libc=ctypes.CDLL(None, use_errno=True); r=libc.syscall(425, 1, 0); assert r == -1 and ctypes.get_errno() == errno.EPERM'"
+        ]
+  rAudClose <- case parseScript "<aud-close>" audCloseSrc >>= checkScript of
+    Left d -> pure (Fail "hardening #4a parse" (T.unpack (formatDiag d)))
+    Right c -> do
+      (rc, evs) <- runPosixAudited [] (lowerScript c)
+      let hit = any (\case AuditSeccomp s _ _ -> s == "io_uring_setup"; _ -> False) evs
+      assertEq "hardening #4a: runPosixAudited survives fd.close 3.. before sec.seccomp"
+        (0, True)
+        (rc, hit)
+
+  -- Point 4b: runPosixAudited captures denials from BOTH a guard child AND the main continuation + defer!
+  let audMultiSrc = T.unlines
+        [ "defer { true }"
+        , "guard {"
+        , "  sec.no_new_privs"
+        , "  sec.seccomp profile=no-ptrace"
+        , "  /usr/bin/python3 -c 'import ctypes, errno; libc=ctypes.CDLL(None, use_errno=True); r=libc.syscall(101, 0, 0, 0, 0); assert r == -1 and ctypes.get_errno() == errno.EPERM'"
+        , "}"
+        , "sec.no_new_privs"
+        , "sec.seccomp profile=no-io-uring"
+        , "/usr/bin/python3 -c 'import ctypes, errno; libc=ctypes.CDLL(None, use_errno=True); r=libc.syscall(425, 1, 0); assert r == -1 and ctypes.get_errno() == errno.EPERM'"
+        ]
+  rAudMulti <- case parseScript "<aud-multi>" audMultiSrc >>= checkScript of
+    Left d -> pure (Fail "hardening #4b parse" (T.unpack (formatDiag d)))
+    Right c -> do
+      (rc, evs) <- runPosixAudited [] (lowerScript c)
+      let hitPtrace  = any (\case AuditSeccomp s _ _ -> s == "ptrace"; _ -> False) evs
+          hitIoUring = any (\case AuditSeccomp s _ _ -> s == "io_uring_setup"; _ -> False) evs
+      assertEq "hardening #4b: runPosixAudited captures denials across defer + guard child + main seccomp"
+        (0, True, True)
+        (rc, hitPtrace, hitIoUring)
+
+  -- Point 5: Parallel `for ... jobs=2` does NOT reap an unrelated `spawn` background child!
+  let parOut = tmpDir </> "par-spawn.txt"
+      parSrc = T.unlines
+        [ "spawn BG = { exit 7 }"
+        , "for x in [\"a\", \"b\", \"c\", \"d\"] jobs=2 {"
+        , "  sleep 0.05"
+        , "}"
+        , "wait RC = $BG"
+        , "fd.redir 1 > \"" <> T.pack parOut <> "\""
+        , "printf \"bg=%s\" $RC"
+        ]
+  rParSpawn <- runKl parSrc >>= \case
+    Right 0 -> do
+      got <- readFile parOut
+      assertEq "hardening #5: parallel for jobs=2 waits only on its own PIDs without reaping unrelated spawn"
+        "bg=7"
+        got
+    other -> pure (Fail "hardening #5 parallel for + spawn" (show other))
+
+  -- Point 6a: Multiple adjacent '=' in unquoted CLI args + unbraced "$NAME-$VER" vs braced "${my-var}"
+  let lexParseSrc = T.unlines
+        [ "let {"
+        , "  NAME = \"pkg\""
+        , "  VER = \"1.0\""
+        , "  my-var = \"hyph\""
+        , "}"
+        , "echo --opt=a=b -DFOO=$NAME=$VER K= \"$NAME-$VER\" \"${my-var}\""
+        ]
+  rLexParse <- case compileSim lexParseSrc [] defaultMockOS of
+    Right (0, os) ->
+      assertEq "hardening #6a: multi-'=' unquoted args + \"$NAME-$VER\" + \"${my-var}\""
+        "--opt=a=b -DFOO=pkg=1.0 K= pkg-1.0 hyph\n"
+        (simStdout os)
+    other -> pure (Fail "hardening #6a lex/parse" (show (fmap (\(c, o) -> (c, simStdout o)) other)))
+
+  -- Point 6b: Sim longest-prefix mount RO enforcement for ns.remount_ro / + writable submount /out
+  let simRoSrc = T.unlines
+        [ "ns.unshare user mount"
+        , "ns.tmpfs /mnt"
+        , "ns.bind_rw /out /mnt/out"
+        , "ns.pivot_root /mnt"
+        , "ns.remount_ro /"
+        , "try ROOT_WR = { fd.redir 1 > /stray.txt; echo nope }"
+        , "guard { fd.redir 1 > /out/ok.txt; printf fine }"
+        , "let { GOT = capture { fd.redir 0 < /out/ok.txt; cat } }"
+        , "printf \"$ROOT_WR|$GOT\""
+        ]
+  rSimRo <- case compileSim simRoSrc [] defaultMockOS of
+    Right (0, os) ->
+      assertEq "hardening #6b: Sim enforces ns.remount_ro / while allowing writable submount /out"
+        "111|fine"
+        (simStdout os)
+    other -> pure (Fail "hardening #6b sim remount_ro" (show (fmap (\(c, o) -> (c, simStdout o)) other)))
+
+  -- Point 6c: Plan round-trip for `pipe` PID binding & `concatLists` inside `each` + `.kl` syntax
+  let rtPipeListProg :: KlineTerm r => Closed r
+      rtPipeListProg = closed $ do
+        l1 <- split (lit ",") (lit "a,b")
+        l2 <- split (lit ",") (lit "c")
+        let combined = concatLists [l1, litList [lit "mid"], l2]
+        _ <- guard $ closed $ do
+          x <- each combined
+          exec (lit "printf") [arg x]
+        pId <- pipe (closed (exec (lit "printf") [arg (lit "piped")]))
+        _ <- waitPid pId
+        exec (lit "cat") []
+      rtEmitted = renderPlan rtPipeListProg
+      (rcP0, osP0) = runSim defaultMockOS rtPipeListProg
+  rPlanRt <- case parseScript "<rt-pipe-list>" rtEmitted >>= checkScript of
+    Left d -> pure (Fail "hardening #6c Plan round-trip" (T.unpack (formatDiag d) <> "\n---\n" <> T.unpack rtEmitted))
+    Right c -> do
+      let (rcP1, osP1) = runSim defaultMockOS (lowerScript c)
+      assertEq "hardening #6c: Plan round-trips pipe PID binding & concatLists in each"
+        (rcP0, simStdout osP0, True)
+        (rcP1, simStdout osP1, T.isInfixOf "pipe pid" rtEmitted && T.isInfixOf "[@l0, mid, @l1]" rtEmitted)
+
+  -- Point 6d: Meta RFC 8259 JSON escaping for control chars < 0x20
+  let ctrlMeta = Map.singleton "ctrl" (MetaStr "a\x00\b\f\x1f\&b")
+      ctrlJson = renderMetaJson ctrlMeta
+  rMetaEsc <- assertTrue "hardening #6d: Meta JSON escapes control characters (< 0x20)"
+    (T.isInfixOf "\"a\\u0000\\b\\f\\u001fb\"" ctrlJson)
+    (T.unpack ctrlJson)
+
+  removeDirectoryRecursive tmpDir
+  pure ([rRlimClamp, rCapKeep] ++ rTypestateChecks ++ [rAudClose, rAudMulti, rParSpawn, rLexParse, rSimRo, rPlanRt, rMetaEsc])
 
 -- ---------------------------------------------------------------------------
 -- Main
@@ -1472,6 +1683,7 @@ main = do
     , testIncludeAndHooks
     , testPivotRootAndMounts
     , testSeccompUnotifyAudit
+    , testHardening
     ]
   let failures = [ (n, m) | Fail n m <- results ]
       passed   = length [ () | Pass _ <- results ]

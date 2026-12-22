@@ -111,8 +111,11 @@ foreign import ccall unsafe "kline_landlock_apply"
 foreign import ccall safe "kline_wait_pid_timeout"
   c_wait_pid_timeout :: CPid -> CInt -> CInt -> Ptr CInt -> IO CInt
 
+foreign import ccall safe "kline_wait_any_of"
+  c_wait_any_of :: Ptr CPid -> CInt -> Ptr CPid -> Ptr CInt -> IO CInt
+
 foreign import ccall unsafe "kline_uidgid"
-  c_uidgid :: Word32 -> Word32 -> IO CInt
+  c_uidgid :: Word32 -> Word32 -> Ptr CInt -> CInt -> IO CInt
 
 foreign import ccall unsafe "kline_cap_drop"
   c_cap_drop :: Ptr CInt -> CInt -> IO CInt
@@ -149,6 +152,12 @@ foreign import ccall unsafe "kline_seccomp_profile"
 
 foreign import ccall unsafe "kline_seccomp_profile_unotify"
   c_seccomp_profile_unotify :: CInt -> CInt -> IO CInt
+
+foreign import ccall unsafe "kline_relocate_high_cloexec"
+  c_relocate_high_cloexec :: CInt -> IO CInt
+
+foreign import ccall unsafe "kline_dup_cloexec_preserve"
+  c_dup_cloexec_preserve :: CInt -> IO CInt
 
 foreign import ccall unsafe "kline_socketpair_cloexec"
   c_socketpair_cloexec :: Ptr CInt -> Ptr CInt -> IO CInt
@@ -187,6 +196,7 @@ data PosixCtx = PosixCtx
   , posixExpectedPpid :: !(Maybe ProcessID)
   , posixAuditSockFd  :: !(Maybe Fd)
   , posixOfflineNet   :: !Bool
+  , posixKeptCaps     :: ![KT.Cap]
   }
   deriving (Eq, Show)
 
@@ -201,7 +211,7 @@ newtype Posix = Posix { unPosix :: PosixCtx -> IO Int }
 -- | Execute a closed @kline@ program with the given script positional args.
 runPosix :: [Text] -> Closed Posix -> IO Int
 runPosix args (Posix action) =
-  (action (PosixCtx { posixArgs = args, posixChainPrefix = [], posixExpectedPpid = Nothing, posixAuditSockFd = Nothing, posixOfflineNet = False })
+  (action (PosixCtx { posixArgs = args, posixChainPrefix = [], posixExpectedPpid = Nothing, posixAuditSockFd = Nothing, posixOfflineNet = False, posixKeptCaps = [] })
     `catch` \(ExecFailure prog err) -> do
       hPutStrLn stderr ("kline: exec " <> prog <> ": " <> show err)
       pure (if isDoesNotExistError err then 127 else 126))
@@ -232,12 +242,14 @@ runPosixAudited args (Posix action) = do
           childPid <- forkProcess $ do
             closeIfOpen sv0
             closeIfOpen audFd
+            sv1High <- c_relocate_high_cloexec sv1
             let ctx0 = PosixCtx
                   { posixArgs         = args
                   , posixChainPrefix  = []
                   , posixExpectedPpid = Just parentPid
-                  , posixAuditSockFd  = Just (Fd sv1)
+                  , posixAuditSockFd  = Just (Fd sv1High)
                   , posixOfflineNet   = False
+                  , posixKeptCaps     = []
                   }
             code <-
               ((action ctx0)
@@ -458,12 +470,52 @@ resolveGid t = case reads (T.unpack t) of
   [(n :: Word32, "")] -> pure n
   _                   -> fromIntegral . groupID <$> getGroupEntryForName (T.unpack t)
 
-closeRangeFrom :: Fd -> IO ()
-closeRangeFrom (Fd start) = do
-  rc <- c_close_range (fromIntegral start) maxBound 0
-  when (rc < 0) $
-    forM_ [start .. 1024] $ \n ->
-      ignoreIO (closeFd (Fd n))
+preserveAuditFd :: Fd -> PosixCtx -> IO PosixCtx
+preserveAuditFd target ctx = case posixAuditSockFd ctx of
+  Just aud@(Fd afd) | aud == target -> do
+    nfd <- c_dup_cloexec_preserve afd
+    if nfd >= 0
+      then pure ctx { posixAuditSockFd = Just (Fd nfd) }
+      else pure ctx
+  _ -> pure ctx
+
+closeRangeFrom :: Maybe Fd -> Fd -> IO ()
+closeRangeFrom mKeep (Fd start) = case mKeep of
+  Just (Fd keep) | keep >= start -> do
+    rc1 <- if keep > start
+             then c_close_range (fromIntegral start) (fromIntegral (keep - 1)) 0
+             else pure 0
+    rc2 <- c_close_range (fromIntegral (keep + 1)) maxBound 0
+    when (rc1 < 0 || rc2 < 0) $
+      forM_ [start .. 1024] $ \n ->
+        when (n /= keep) (ignoreIO (closeFd (Fd n)))
+  _ -> do
+    rc <- c_close_range (fromIntegral start) maxBound 0
+    when (rc < 0) $
+      forM_ [start .. 1024] $ \n ->
+        ignoreIO (closeFd (Fd n))
+
+waitAnyTracked :: Set.Set ProcessID -> IO (Maybe (ProcessID, Int))
+waitAnyTracked active
+  | Set.null active = pure Nothing
+  | otherwise = do
+      let pids = Set.toList active
+      withArray pids $ \pidsPtr ->
+        alloca $ \outPidPtr ->
+          alloca $ \outCodePtr -> do
+            rc <- c_wait_any_of pidsPtr (fromIntegral (length pids)) outPidPtr outCodePtr
+            if rc == 0
+              then do
+                p <- peek outPidPtr
+                c <- fromIntegral <$> peek outCodePtr
+                pure (Just (p, c))
+              else do
+                e <- getErrno
+                if e == eNOSYS
+                  then do
+                    mres <- getAnyProcessStatus True False
+                    pure (fmap (\(p, st) -> (p, exitStatusToInt st)) mres)
+                  else throwIO (errnoToIOError "each" e Nothing Nothing)
 
 -- ---------------------------------------------------------------------------
 -- Pure glob matcher + directory expansion
@@ -589,37 +641,44 @@ instance KlineOpen Posix where
         k ctx
 
   kFdOpen targetFd mode opts (PosixVal path) (Posix k) = Posix $ \ctx -> do
+    ctx' <- preserveAuditFd targetFd ctx
     fd <- openFdWith mode opts (T.unpack path)
     moveFd targetFd fd
-    k ctx
+    k ctx'
 
   kFdCopy dst src (Posix k) = Posix $ \ctx -> do
+    ctx' <- preserveAuditFd dst ctx
     when (dst /= src) (void (dupTo src dst))
-    k ctx
+    k ctx'
 
   kFdMove dst src (Posix k) = Posix $ \ctx -> do
+    ctx' <- preserveAuditFd dst ctx
     moveFd dst src
-    k ctx
+    k ctx'
 
   kFdSwap a b (Posix k) = Posix $ \ctx -> do
+    ctx1 <- preserveAuditFd a ctx
+    ctx2 <- preserveAuditFd b ctx1
     when (a /= b) $ do
       tmp <- dup a
       void (dupTo b a)
       void (dupTo tmp b)
       closeFd tmp
-    k ctx
+    k ctx2
 
   kFdClose fd (Posix k) = Posix $ \ctx -> do
+    ctx' <- preserveAuditFd fd ctx
     closeFd fd
-    k ctx
+    k ctx'
 
   kFdCloseFrom fd (Posix k) = Posix $ \ctx -> do
-    closeRangeFrom fd
+    closeRangeFrom (posixAuditSockFd ctx) fd
     k ctx
 
   kFdHeredoc fd (PosixVal txt) (Posix k) = Posix $ \ctx -> do
+    ctx' <- preserveAuditFd fd ctx
     heredocFd fd txt
-    k ctx
+    k ctx'
 
   kFdLock (Fd fd) mode nb (Posix k) = Posix $ \ctx -> do
     let ex = case mode of KT.LockExclusive -> 1; KT.LockShared -> 0
@@ -627,22 +686,24 @@ instance KlineOpen Posix where
     k ctx
 
   kFdListenTcp targetFd (PosixVal host) port backlog (Posix k) = Posix $ \ctx -> do
+    ctx' <- preserveAuditFd targetFd ctx
     sfd <- withCString (T.unpack host) $ \chost ->
       c_listen_tcp chost (fromIntegral port) (fromIntegral backlog)
     when (sfd < 0) $ do
       e <- getErrno
       throwIO (errnoToIOError "fd.listen_tcp" e Nothing Nothing)
     moveFd targetFd (Fd sfd)
-    k ctx
+    k ctx'
 
   kFdListenUnix targetFd (PosixVal path) backlog (Posix k) = Posix $ \ctx -> do
+    ctx' <- preserveAuditFd targetFd ctx
     sfd <- withCString (T.unpack path) $ \cpath ->
       c_listen_unix cpath (fromIntegral backlog)
     when (sfd < 0) $ do
       e <- getErrno
       throwIO (errnoToIOError "fd.listen_unix" e Nothing Nothing)
     moveFd targetFd (Fd sfd)
-    k ctx
+    k ctx'
 
   kNoNewPrivs (Posix k) = Posix $ \ctx -> do
     checkC "sec.no_new_privs" c_no_new_privs
@@ -662,14 +723,16 @@ instance KlineOpen Posix where
   kUidGid (PosixVal u) (PosixVal g) (Posix k) = Posix $ \ctx -> do
     uid <- resolveUid u
     gid <- resolveGid g
-    checkC "sec.uidgid" (c_uidgid uid gid)
-    k ctx
+    let cKeep = map KT.capToCInt (posixKeptCaps ctx)
+    withArray cKeep $ \ptr ->
+      checkC "sec.uidgid" (c_uidgid uid gid ptr (fromIntegral (length cKeep)))
+    k ctx { posixKeptCaps = [] }
 
   kCapDrop keep (Posix k) = Posix $ \ctx -> do
     let cCaps = map KT.capToCInt keep
     withArray cCaps $ \ptr ->
       checkC "sec.cap_drop" (c_cap_drop ptr (fromIntegral (length cCaps)))
-    k ctx
+    k ctx { posixKeptCaps = keep }
 
   kSeccomp spec (Posix k) = Posix $ \ctx -> do
     ctx' <- case (spec, posixAuditSockFd ctx) of
@@ -702,7 +765,10 @@ instance KlineOpen Posix where
   kUnshare nss mapRoot (Posix k) = Posix $ \ctx -> do
     let mask = foldl (.|.) 0 (map KT.nsBit nss)
         mr   = if mapRoot then 1 else 0
-        ctx' = ctx { posixOfflineNet = posixOfflineNet ctx || KT.NsNet `elem` nss }
+        ctx' = ctx
+          { posixOfflineNet = posixOfflineNet ctx || KT.NsNet `elem` nss
+          , posixKeptCaps   = if KT.NsUser `elem` nss then [] else posixKeptCaps ctx
+          }
     rc <- c_unshare mask mr
     if rc == 0
       then k ctx'
@@ -920,12 +986,11 @@ instance KlineOpen Posix where
             goPar maxPar (Set.insert p active) firstErr vs ctx
         | Set.null active = pure firstErr
         | otherwise = do
-            mres <- getAnyProcessStatus True False
+            mres <- waitAnyTracked active
             case mres of
               Nothing -> pure firstErr
-              Just (p, st) ->
+              Just (p, code) ->
                 let active' = Set.delete p active
-                    code    = exitStatusToInt st
                     err'    = if firstErr == 0 && code /= 0 then code else firstErr
                 in goPar maxPar active' err' remaining ctx
 

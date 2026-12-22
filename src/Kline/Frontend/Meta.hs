@@ -15,10 +15,12 @@ module Kline.Frontend.Meta
   , renderMetaKV
   ) where
 
+import Data.Char (ord)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
+import Numeric (showHex)
 
 data MetaVal
   = MetaStr  !Text
@@ -88,10 +90,17 @@ jsonStr s = "\"" <> T.concatMap esc s <> "\""
   where
     esc '"'  = "\\\""
     esc '\\' = "\\\\"
+    esc '\b' = "\\b"
+    esc '\f' = "\\f"
     esc '\n' = "\\n"
     esc '\r' = "\\r"
     esc '\t' = "\\t"
-    esc c    = T.singleton c
+    esc c
+      | ord c < 0x20 =
+          let hex = showHex (ord c) ""
+              pad = replicate (4 - length hex) '0'
+          in T.pack ("\\u" <> pad <> hex)
+      | otherwise = T.singleton c
 
 -- | Render a 'Meta' map as @.SRCINFO@-style @key = value@ lines.
 renderMetaKV :: Meta -> Text

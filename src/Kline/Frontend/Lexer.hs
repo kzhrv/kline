@@ -46,8 +46,9 @@ lexScript file input = go (Pos 1 1) (T.unpack input) []
     advance (Pos l _) '\n' = Pos (l + 1) 1
     advance (Pos l c) _    = Pos l (c + 1)
 
-    isIdentStart c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
-    isIdentChar  c = isAlphaNum c || c == '_' || c == '-'
+    isIdentStart c      = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+    isIdentChar  c      = isAlphaNum c || c == '_' || c == '-'
+    isInterpIdentChar c = isAlphaNum c || c == '_'
 
     isWordChar c =
       c `notElem` (" \t\r\n#;{}[],\"'$@=<>!|\\" :: String)
@@ -247,7 +248,7 @@ lexScript file input = go (Pos 1 1) (T.unpack input) []
                     k (T.pack name) (advance p2 '}') r3
                   _ -> Left (Diag (mkSpan cur p2) "invalid or unterminated ${...} interpolation")
            (c : _) | isIdentStart c ->
-             let (name, r2) = span isIdentChar rest
+             let (name, r2) = span isInterpIdentChar rest
                  p2 = foldl advance p1 name
              in k (T.pack name) p2 r2
            _ -> Left (Diag (mkSpan cur p1) "bare '$' inside double-quoted string (escape as '\\$' or use single-quoted raw string)")

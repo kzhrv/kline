@@ -141,8 +141,8 @@ expandStmt stack curFile (Located sp stmt) = case stmt of
     wrap1 (StmtMatch scrut) <$> mapEitherM (expandArm stack curFile) arms
   StmtSpliceMatch scrut arms ->
     wrap1 (StmtSpliceMatch scrut) <$> mapEitherM (expandArm stack curFile) arms
-  StmtPipe blocks ->
-    wrap1 StmtPipe <$> mapEitherM (expandStmts stack curFile) blocks
+  StmtPipe mvar blocks ->
+    wrap1 (StmtPipe mvar) <$> mapEitherM (expandStmts stack curFile) blocks
   StmtSpawn mv body ->
     wrap1 (StmtSpawn mv) <$> expandStmts stack curFile body
   StmtForList v l mj body ->

@@ -1,9 +1,10 @@
 -- | Lower a statically checked @.kl@ script directly into the phase-indexed
 -- @Kline@ continuation monad.
 --
--- Notice that 'lowerPrefix' only requires 'KlineOpen' (producing
--- @Kline 'Open r ()@), so GHC itself verifies that lowered @splice@ branches
--- can never emit terminal @exec@/@exit@ operations.
+-- Notice that 'lowerPrefix' produces @Prefix r@ (@Kline 'Open r ()@), so GHC
+-- itself verifies that lowered @splice@ branches and @env:*@ hooks can never
+-- emit undelimited terminal @exec@/@exit@ operations (while still permitting
+-- delimited child blocks such as @guard@/@capture@/@defer@ via 'KlineTerm').
 module Kline.Frontend.Lower
   ( lowerScript
   , lowerClosed
@@ -229,8 +230,9 @@ lowerVal env = \case
 
 lowerList :: KlineOpen r => LowerEnv r -> CheckedList -> ListVal r
 lowerList env = \case
-  CListLit vs -> litList (map (lowerVal env) vs)
-  CListVar v  -> Map.findWithDefault (litList []) v (leLists env)
+  CListLit vs    -> litList (map (lowerVal env) vs)
+  CListVar v     -> Map.findWithDefault (litList []) v (leLists env)
+  CListConcat ls -> concatLists (map (lowerList env) ls)
 
 lowerArg :: KlineOpen r => LowerEnv r -> CheckedArg -> Arg (Val r) (ListVal r)
 lowerArg env = \case

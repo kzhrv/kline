@@ -207,6 +207,42 @@ landlockAllowsPath mode path = all layerAllows
 ensureSlash :: Text -> Text
 ensureSlash r = if T.isSuffixOf "/" r then r else r <> "/"
 
+-- | Replay simulated mount transitions (including @pivot_root@ re-rooting and
+-- @remount_ro@) into an active mount table and determine whether @path@ falls
+-- under a read-only mount via longest-prefix matching (mirroring Linux VFS).
+simPathReadOnly :: Text -> [SimMount] -> Bool
+simPathReadOnly path mounts =
+  let table = foldl applyMount Map.empty mounts
+      matches =
+        [ (T.length mp, isRo)
+        | (mp, isRo) <- Map.toList table
+        , path == mp || T.isPrefixOf (ensureSlash mp) path
+        ]
+  in case matches of
+       [] -> False
+       _  -> snd (foldl1 (\a b -> if fst b > fst a then b else a) matches)
+  where
+    applyMount tbl = \case
+      SimTmpfs tgt _ ->
+        let pfx = ensureSlash tgt
+            cleared = Map.filterWithKey (\k _ -> k /= tgt && not (T.isPrefixOf pfx k)) tbl
+        in Map.insert tgt False cleared
+      SimBind _ dst ro ->
+        Map.insert dst ro tbl
+      SimSymlink _ _ ->
+        tbl
+      SimPivotRoot nr ->
+        let pfx = ensureSlash nr
+            rerooted = Map.fromList $
+              [ ("/", ro) | Just ro <- [Map.lookup nr tbl] ] ++
+              [ ("/" <> T.drop (T.length pfx) k, ro)
+              | (k, ro) <- Map.toList tbl
+              , T.isPrefixOf pfx k
+              ]
+        in rerooted
+      SimRemountRo tgt ->
+        Map.insert tgt True tbl
+
 instance KlineOpen Sim where
   newtype Val Sim     = SimVal { unSimVal :: Text }
   newtype ListVal Sim = SimList { unSimList :: [Text] }
@@ -252,7 +288,7 @@ instance KlineOpen Sim where
     ms <- gets simMounts
     let roBlocked = case mode of
           OpenRead -> False
-          _        -> any (\case SimBind _ dst True -> path == dst || T.isPrefixOf (ensureSlash dst) path; _ -> False) ms
+          _        -> simPathReadOnly path ms
     if roBlocked || not (landlockAllowsPath mode path ll)
       then pure 111
       else case mode of

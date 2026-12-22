@@ -1091,9 +1091,14 @@ parseOptionalElse mChain = do
 parsePipe :: P (Located Stmt)
 parsePipe = do
   sp <- locSpan <$> next
+  mvar <- parseOptionalAssignVar
   b1 <- parseBlock
   rest <- parseMoreBlocks
-  pure (Located sp (StmtPipe (b1 : rest)))
+  case (mvar, rest) of
+    (Just _, _ : _) ->
+      failAt sp "'pipe VAR = { ... }' binds a single producer PID and accepts only one block"
+    _ ->
+      pure (Located sp (StmtPipe mvar (b1 : rest)))
 
 parseSpawn :: P (Located Stmt)
 parseSpawn = do
@@ -1236,13 +1241,21 @@ parseListExpr = do
       pure (Located (locSpan t) (ListVar v))
     TokLBrack -> do
       sp0 <- locSpan <$> next
-      items <- parseBracketItems parseValExpr
+      items <- parseBracketItems parseListItem
       sp1 <- expect TokRBrack "']'"
       pure (Located (spanJoin sp0 sp1) (ListLit items))
     TokVar v ->
       failAt (locSpan t) ("scalar variable '$" <> v <> "' cannot be used where a list is required")
     tok ->
       failAt (locSpan t) ("expected list literal '[...]' or '@list', got " <> describeTok tok)
+
+parseListItem :: P ArgExpr
+parseListItem = do
+  t <- peek
+  case locVal t of
+    TokListVar _ -> ArgExprSplice <$> parseListExpr
+    TokLBrack    -> ArgExprSplice <$> parseListExpr
+    _            -> ArgExprVal <$> parseValExpr
 
 parseCmdArgs :: P [ArgExpr]
 parseCmdArgs = do
@@ -1261,18 +1274,30 @@ parseOneArg = do
     TokLBrack    -> ArgExprSplice <$> parseListExpr
     _ -> do
       v1 <- parseValExpr
+      ArgExprVal <$> joinAdjacentEq (locSpan v1) [locVal v1]
+  where
+    joinAdjacentEq curSpan acc = do
       tEq <- peek
       case locVal tEq of
-        TokEq | spanEnd (locSpan v1) == spanStart (locSpan tEq) -> do
+        TokEq | spanEnd curSpan == spanStart (locSpan tEq) -> do
           _ <- next
+          let spAfterEq = spanJoin curSpan (locSpan tEq)
           tRhs <- peek
-          if spanEnd (locSpan tEq) == spanStart (locSpan tRhs)
+          if spanEnd (locSpan tEq) == spanStart (locSpan tRhs) && isValTok (locVal tRhs)
             then do
-              v2 <- parseValExpr
-              let combined = Located (spanJoin (locSpan v1) (locSpan v2)) (ValConcat [locVal v1, ValLit "=", locVal v2])
-              pure (ArgExprVal combined)
-            else pure (ArgExprVal (Located (spanJoin (locSpan v1) (locSpan tEq)) (ValConcat [locVal v1, ValLit "="])))
-        _ -> pure (ArgExprVal v1)
+              vNext <- parseValExpr
+              joinAdjacentEq (spanJoin spAfterEq (locSpan vNext)) (locVal vNext : ValLit "=" : acc)
+            else
+              joinAdjacentEq spAfterEq (ValLit "=" : acc)
+        _ -> case reverse acc of
+          [single] -> pure (Located curSpan single)
+          parts    -> pure (Located curSpan (ValConcat parts))
+
+    isValTok (TokWord _)      = True
+    isValTok (TokRawStr _)    = True
+    isValTok (TokInterpStr _) = True
+    isValTok (TokVar _)       = True
+    isValTok _                = False
 
 -- ---------------------------------------------------------------------------
 -- Option & literal helpers

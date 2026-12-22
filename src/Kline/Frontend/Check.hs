@@ -53,36 +53,51 @@ data PrivState = PrivNormal | PrivUnpriv
 -- | Monotonic Linux security typestate tracked statically along every
 -- continuation path and joined conservatively across @splice@ branches.
 data SecState = SecState
-  { secNoNewPrivs  :: !Bool
-  , secPriv        :: !PrivState
-  , secKeptNetBind :: !Bool
-  , secHasUtsNs    :: !Bool
-  , secHasMountNs  :: !Bool
-  , secLandlocked  :: !Bool
-  , secSeccomped   :: !Bool
+  { secNoNewPrivs   :: !Bool
+  , secPriv         :: !PrivState
+  , secKeptNetBind  :: !Bool
+  , secHasUtsNs     :: !Bool
+  , secHasMountNs   :: !Bool
+  , secHasNetNs     :: !Bool
+  , secUserNsCaps   :: !Bool
+  , secCapsDropped  :: !Bool
+  , secLandlocked   :: !Bool
+  , secNetDenied    :: !Bool
+  , secSeccomped    :: !Bool
+  , secMountBlocked :: !Bool
   }
   deriving (Eq, Show)
 
 initialSecState :: SecState
 initialSecState = SecState
-  { secNoNewPrivs  = False
-  , secPriv        = PrivNormal
-  , secKeptNetBind = False
-  , secHasUtsNs    = False
-  , secHasMountNs  = False
-  , secLandlocked  = False
-  , secSeccomped   = False
+  { secNoNewPrivs   = False
+  , secPriv         = PrivNormal
+  , secKeptNetBind  = False
+  , secHasUtsNs     = False
+  , secHasMountNs   = False
+  , secHasNetNs     = False
+  , secUserNsCaps   = False
+  , secCapsDropped  = False
+  , secLandlocked   = False
+  , secNetDenied    = False
+  , secSeccomped    = False
+  , secMountBlocked = False
   }
 
 joinSec :: SecState -> SecState -> SecState
 joinSec a b = SecState
-  { secNoNewPrivs  = secNoNewPrivs a && secNoNewPrivs b
-  , secPriv        = if secPriv a == PrivUnpriv || secPriv b == PrivUnpriv then PrivUnpriv else PrivNormal
-  , secKeptNetBind = secKeptNetBind a && secKeptNetBind b
-  , secHasUtsNs    = secHasUtsNs a && secHasUtsNs b
-  , secHasMountNs  = secHasMountNs a && secHasMountNs b
-  , secLandlocked  = secLandlocked a && secLandlocked b
-  , secSeccomped   = secSeccomped a && secSeccomped b
+  { secNoNewPrivs   = secNoNewPrivs a && secNoNewPrivs b
+  , secPriv         = if secPriv a == PrivUnpriv || secPriv b == PrivUnpriv then PrivUnpriv else PrivNormal
+  , secKeptNetBind  = secKeptNetBind a && secKeptNetBind b
+  , secHasUtsNs     = secHasUtsNs a && secHasUtsNs b
+  , secHasMountNs   = secHasMountNs a && secHasMountNs b
+  , secHasNetNs     = secHasNetNs a && secHasNetNs b
+  , secUserNsCaps   = secUserNsCaps a && secUserNsCaps b
+  , secCapsDropped  = secCapsDropped a || secCapsDropped b
+  , secLandlocked   = secLandlocked a && secLandlocked b
+  , secNetDenied    = secNetDenied a || secNetDenied b
+  , secSeccomped    = secSeccomped a && secSeccomped b
+  , secMountBlocked = secMountBlocked a || secMountBlocked b
   }
 
 data CheckedVal
@@ -94,6 +109,7 @@ data CheckedVal
 data CheckedList
   = CListLit ![CheckedVal]
   | CListVar !Text
+  | CListConcat ![CheckedList]
   deriving (Eq, Show)
 
 data CheckedArg
@@ -400,7 +416,7 @@ checkClosed blockSp env0 stmts0 = go env0 stmts0 []
         Right (CheckedClosed (reverse acc) (TMatchTail cScrut cArms cDef))
 
       -- `pipe` with 2+ blocks in tail position => variadic pipeline
-      StmtPipe blocks | length blocks >= 2 && null rest -> do
+      StmtPipe Nothing blocks | length blocks >= 2 && null rest -> do
         cs <- mapM (checkClosed sp env) blocks
         Right (CheckedClosed (reverse acc) (TPipeAll cs))
 
@@ -480,11 +496,13 @@ checkOneOpen sp env = \case
 
   StmtFdListenTcp fd host port backlog -> do
     let sec = ceSec env
-    if port > 0 && port < 1024 && secPriv sec == PrivUnpriv && not (secKeptNetBind sec)
-      then Left (Diag sp "typestate error: 'fd.listen_tcp' on privileged port <1024 cannot appear after 'sec.uidgid' (bind before dropping privileges or keep NET_BIND_SERVICE)")
-      else do
-        ch <- checkVal env host
-        Right ([OFdListenTcp fd ch port backlog], env)
+    if secNetDenied sec
+      then Left (Diag sp "typestate error: 'fd.listen_tcp' cannot appear after 'sec.landlock { net none }' (pre-bind sockets before locking down networking)")
+      else if port > 0 && port < 1024 && (secPriv sec == PrivUnpriv || secCapsDropped sec) && not (secKeptNetBind sec) && not (secHasNetNs sec)
+        then Left (Diag sp "typestate error: 'fd.listen_tcp' on privileged port <1024 cannot appear after 'sec.uidgid' or 'sec.cap_drop' (bind before dropping privileges or keep NET_BIND_SERVICE)")
+        else do
+          ch <- checkVal env host
+          Right ([OFdListenTcp fd ch port backlog], env)
 
   StmtFdListenUnix fd path backlog -> do
     cp <- checkVal env path
@@ -501,7 +519,12 @@ checkOneOpen sp env = \case
         then Left (Diag sp "'sec.landlock' requires at least one rule")
         else do
           crules <- mapM (checkLandlockRule env) rules
-          let s' = (ceSec env) { secLandlocked = True }
+          let hasNetNone = any (\case LLNetNone -> True; _ -> False) rules
+              hasTcpBind = any (\case LLNet LLBindTcp _ -> True; _ -> False) rules
+              s' = (ceSec env)
+                { secLandlocked = True
+                , secNetDenied  = secNetDenied (ceSec env) || (hasNetNone && not hasTcpBind)
+                }
           Right ([OLandlock crules], env { ceSec = s' })
 
   StmtRlimit lims -> Right ([ORlimit lims], env)
@@ -509,15 +532,20 @@ checkOneOpen sp env = \case
   StmtUidGid u g -> do
     cu <- checkVal env u
     cg <- checkVal env g
-    let s' = (ceSec env) { secPriv = PrivUnpriv }
+    let s' = (ceSec env) { secPriv = PrivUnpriv, secUserNsCaps = False }
     Right ([OUidGid cu cg], env { ceSec = s' })
 
   StmtCapDrop keep ->
-    if secPriv (ceSec env) == PrivUnpriv
-      then Left (Diag sp "typestate error: 'sec.cap_drop' cannot appear after 'sec.uidgid'")
-      else
-        let s' = (ceSec env) { secKeptNetBind = CapNetBindService `elem` keep }
-        in Right ([OCapDrop keep], env { ceSec = s' })
+    let sec = ceSec env
+    in if secPriv sec == PrivUnpriv && not (secUserNsCaps sec)
+         then Left (Diag sp "typestate error: 'sec.cap_drop' cannot appear after 'sec.uidgid'")
+         else
+           let s' = sec
+                 { secKeptNetBind = (secPriv sec == PrivNormal || secHasNetNs sec) && (CapNetBindService `elem` keep)
+                 , secUserNsCaps  = False
+                 , secCapsDropped = CapSysAdmin `notElem` keep
+                 }
+           in Right ([OCapDrop keep], env { ceSec = s' })
 
   StmtSeccomp spec ->
     if not (secNoNewPrivs (ceSec env))
@@ -526,41 +554,51 @@ checkOneOpen sp env = \case
         cspec <- case spec of
           SeccompByProfile p -> Right (SeccompByProfile p)
           SeccompByFile fp   -> SeccompByFile <$> checkVal env fp
-        let s' = (ceSec env) { secSeccomped = True }
+        let blocksMount = case spec of
+              SeccompByProfile SeccompHardened -> True
+              _                                -> False
+            s' = (ceSec env)
+              { secSeccomped    = True
+              , secMountBlocked = secMountBlocked (ceSec env) || blocksMount
+              }
         Right ([OSeccomp cspec], env { ceSec = s' })
 
   StmtUnshare nss mapRoot ->
-    if secPriv (ceSec env) == PrivUnpriv && NsUser `notElem` nss
-      then Left (Diag sp "typestate error: unprivileged 'ns.unshare' requires including 'user' namespace")
-      else
-        let s' = (ceSec env)
-              { secHasUtsNs   = secHasUtsNs (ceSec env) || (NsUts `elem` nss)
-              , secHasMountNs = secHasMountNs (ceSec env) || (NsMount `elem` nss)
-              }
-        in Right ([OUnshare nss mapRoot], env { ceSec = s' })
+    let sec = ceSec env
+    in if (secPriv sec == PrivUnpriv || secCapsDropped sec) && not (secUserNsCaps sec) && NsUser `notElem` nss
+         then Left (Diag sp "typestate error: unprivileged 'ns.unshare' requires including 'user' namespace")
+         else
+           let enteredUser = NsUser `elem` nss
+               s' = sec
+                 { secHasUtsNs    = secHasUtsNs sec || (NsUts `elem` nss)
+                 , secHasMountNs  = secHasMountNs sec || (NsMount `elem` nss)
+                 , secHasNetNs    = secHasNetNs sec || (NsNet `elem` nss)
+                 , secUserNsCaps  = if enteredUser then True else secUserNsCaps sec
+                 , secCapsDropped = if enteredUser then False else secCapsDropped sec
+                 }
+           in Right ([OUnshare nss mapRoot], env { ceSec = s' })
 
   StmtHostname h ->
-    if secPriv (ceSec env) == PrivUnpriv && not (secHasUtsNs (ceSec env))
-      then Left (Diag sp "typestate error: 'ns.hostname' after 'sec.uidgid' requires 'ns.unshare ... uts'")
-      else do
-        ch <- checkVal env h
-        Right ([OHostname ch], env)
+    let sec = ceSec env
+    in if secPriv sec == PrivUnpriv && not (secHasUtsNs sec)
+         then Left (Diag sp "typestate error: 'ns.hostname' after 'sec.uidgid' requires 'ns.unshare ... uts'")
+         else if secCapsDropped sec
+           then Left (Diag sp "typestate error: 'ns.hostname' cannot appear after 'sec.cap_drop' without SYS_ADMIN")
+           else do
+             ch <- checkVal env h
+             Right ([OHostname ch], env)
 
-  StmtMountTmpfs target msz ->
-    if not (secHasMountNs (ceSec env))
-      then Left (Diag sp "typestate error: 'ns.tmpfs' requires 'ns.unshare ... mount' first")
-      else do
-        ct <- checkVal env target
-        Right ([OMountTmpfs ct msz], env)
+  StmtMountTmpfs target msz -> do
+    checkMountOp "ns.tmpfs" sp (ceSec env)
+    ct <- checkVal env target
+    Right ([OMountTmpfs ct msz], env)
 
-  StmtMountBind src dst ro ->
+  StmtMountBind src dst ro -> do
     let opName = if ro then "ns.bind_ro" else "ns.bind_rw"
-    in if not (secHasMountNs (ceSec env))
-         then Left (Diag sp ("typestate error: '" <> opName <> "' requires 'ns.unshare ... mount' first"))
-         else do
-           cs <- checkVal env src
-           cd <- checkVal env dst
-           Right ([OMountBind cs cd ro], env)
+    checkMountOp opName sp (ceSec env)
+    cs <- checkVal env src
+    cd <- checkVal env dst
+    Right ([OMountBind cs cd ro], env)
 
   StmtMountSymlink tgt lnk ->
     if not (secHasMountNs (ceSec env))
@@ -570,19 +608,15 @@ checkOneOpen sp env = \case
         cl <- checkVal env lnk
         Right ([OMountSymlink ct cl], env)
 
-  StmtPivotRoot nr ->
-    if not (secHasMountNs (ceSec env))
-      then Left (Diag sp "typestate error: 'ns.pivot_root' requires 'ns.unshare ... mount' first")
-      else do
-        cn <- checkVal env nr
-        Right ([OPivotRoot cn], env)
+  StmtPivotRoot nr -> do
+    checkMountOp "ns.pivot_root" sp (ceSec env)
+    cn <- checkVal env nr
+    Right ([OPivotRoot cn], env)
 
-  StmtMountRemountRo tgt ->
-    if not (secHasMountNs (ceSec env))
-      then Left (Diag sp "typestate error: 'ns.remount_ro' requires 'ns.unshare ... mount' first")
-      else do
-        ct <- checkVal env tgt
-        Right ([OMountRemountRo ct], env)
+  StmtMountRemountRo tgt -> do
+    checkMountOp "ns.remount_ro" sp (ceSec env)
+    ct <- checkVal env tgt
+    Right ([OMountRemountRo ct], env)
 
   StmtMeta _    -> Left (Diag sp "'meta' blocks must appear at the top level of a script")
   StmtEntry _ _ -> Left (Diag sp "'entry' blocks must appear at the top level of a script")
@@ -653,12 +687,15 @@ checkOneOpen sp env = \case
         cArms     = [(cps, opens) | (cps, opens, _) <- checkedArms]
     Right ([OSpliceMatch cScrut cArms defOpens], env { ceSec = mergedSec })
 
-  StmtPipe [prod] -> do
+  StmtPipe mvar [prod] -> do
     cp <- checkClosed sp env prod
-    Right ([OPipe Nothing cp], env)
-  StmtPipe blocks -> do
+    let (mn, env') = bindOptionalScalar mvar env
+    Right ([OPipe mn cp], env')
+  StmtPipe Nothing blocks -> do
     cs <- mapM (checkClosed sp env) blocks
     Right ([OGuard False (CheckedClosed [] (TPipeAll cs))], env)
+  StmtPipe (Just (Located vsp _)) _ ->
+    Left (Diag vsp "'pipe VAR = { ... }' binds a single producer PID and accepts only one block")
 
   StmtSpawn mvar body -> do
     cb <- checkClosed sp env body
@@ -785,11 +822,39 @@ checkScalarVar sp env v = case Map.lookup v (ceVars env) of
 
 checkList :: CheckEnv -> Located ListExpr -> Either Diag CheckedList
 checkList env (Located sp expr) = case expr of
-  ListLit vs -> CListLit <$> mapM (checkVal env) vs
+  ListLit items -> do
+    cargs <- mapM (checkArg env) items
+    pure (groupListArgs cargs)
   ListVar v  -> case Map.lookup v (ceVars env) of
     Just KindList   -> Right (CListVar v)
     Just KindScalar -> Left (Diag sp ("'" <> v <> "' is a scalar; reference it with '$" <> v <> "' instead of '@" <> v <> "'"))
     Nothing         -> Left (Diag sp ("unbound list variable '@" <> v <> "'"))
+  where
+    groupListArgs xs
+      | all (\case CArgVal _ -> True; _ -> False) xs =
+          CListLit [v | CArgVal v <- xs]
+      | otherwise =
+          case coalesce [] xs of
+            [single] -> single
+            parts    -> CListConcat parts
+
+    coalesce acc [] =
+      if null acc then [] else [CListLit (reverse acc)]
+    coalesce acc (CArgVal v : rest) =
+      coalesce (v : acc) rest
+    coalesce acc (CArgSplice cl : rest) =
+      let prefixLit = if null acc then [] else [CListLit (reverse acc)]
+      in prefixLit ++ [cl] ++ coalesce [] rest
+
+checkMountOp :: Text -> Span -> SecState -> Either Diag ()
+checkMountOp opName sp sec
+  | not (secHasMountNs sec) =
+      Left (Diag sp ("typestate error: '" <> opName <> "' requires 'ns.unshare ... mount' first"))
+  | secMountBlocked sec =
+      Left (Diag sp ("typestate error: '" <> opName <> "' cannot appear after 'sec.seccomp profile=hardened' (which denies mount/pivot_root syscalls)"))
+  | secCapsDropped sec =
+      Left (Diag sp ("typestate error: '" <> opName <> "' cannot appear after 'sec.cap_drop' without SYS_ADMIN"))
+  | otherwise = Right ()
 
 checkArg :: CheckEnv -> ArgExpr -> Either Diag CheckedArg
 checkArg env (ArgExprVal v)    = CArgVal <$> checkVal env v

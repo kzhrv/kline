@@ -35,7 +35,7 @@ data ValExpr
   deriving (Eq, Show)
 
 data ListExpr
-  = ListLit ![Located ValExpr]
+  = ListLit ![ArgExpr]
   | ListVar !Text
   deriving (Eq, Show)
 
@@ -133,7 +133,7 @@ data Stmt
   | StmtSplice !(Located CondExpr) ![Located Stmt] !(Maybe [Located Stmt])
   | StmtMatch !(Located ValExpr) ![MatchArm]
   | StmtSpliceMatch !(Located ValExpr) ![MatchArm]
-  | StmtPipe ![[Located Stmt]]
+  | StmtPipe !(Maybe (Located Text)) ![[Located Stmt]]
   | StmtSpawn !(Maybe (Located Text)) ![Located Stmt]
   | StmtWait !(Maybe (Located Text)) !(Located ValExpr)
   | StmtForList !(Located Text) !(Located ListExpr) !(Maybe Int) ![Located Stmt]

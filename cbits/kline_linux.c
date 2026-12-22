@@ -131,16 +131,19 @@ int kline_setrlimit(int kind, uint64_t val) {
     return -1;
   }
 
-  struct rlimit next;
   rlim_t target = (val == UINT64_MAX) ? RLIM_INFINITY : (rlim_t)val;
-  next.rlim_cur = target;
+  rlim_t clamped;
   if (cur.rlim_max == RLIM_INFINITY) {
-    next.rlim_max = target;
+    clamped = target;
   } else if (target == RLIM_INFINITY || target > cur.rlim_max) {
-    next.rlim_max = cur.rlim_max;
+    clamped = cur.rlim_max;
   } else {
-    next.rlim_max = target;
+    clamped = target;
   }
+
+  struct rlimit next;
+  next.rlim_cur = clamped;
+  next.rlim_max = clamped;
 
   return setrlimit(resource, &next);
 }
@@ -485,6 +488,90 @@ int kline_wait_pid_timeout(pid_t pid, int timeout_ms, int kill_sig, int *out_cod
   }
 }
 
+/*
+ * Wait for any one child PID in `pids[0..n_pids-1]` using pidfd_open + poll(),
+ * without reaping unrelated background children (e.g. from `spawn`).
+ * On success, stores the reaped PID in *out_pid and normalized exit code in
+ * *out_code, returning 0. Returns -1 with errno set on failure.
+ */
+int kline_wait_any_of(const pid_t *pids, int n_pids, pid_t *out_pid, int *out_code) {
+  if (!pids || n_pids <= 0 || !out_pid || !out_code) {
+    errno = EINVAL;
+    return -1;
+  }
+
+  struct pollfd stack_pfds[64];
+  struct pollfd *pfds = stack_pfds;
+  if (n_pids > 64) {
+    pfds = calloc((size_t)n_pids, sizeof(struct pollfd));
+    if (!pfds) {
+      errno = ENOMEM;
+      return -1;
+    }
+  }
+  for (int i = 0; i < n_pids; i++) {
+    pfds[i].fd = -1;
+    pfds[i].events = POLLIN;
+    pfds[i].revents = 0;
+  }
+
+  int rc = -1;
+  int saved_errno = 0;
+
+  for (int i = 0; i < n_pids; i++) {
+    int pfd = (int)syscall(__NR_pidfd_open, pids[i], 0);
+    if (pfd < 0) {
+      if (errno == ESRCH) {
+        int wstatus = 0;
+        pid_t w = waitpid(pids[i], &wstatus, WNOHANG);
+        if (w == pids[i]) {
+          *out_pid = pids[i];
+          *out_code = normalize_wstatus(wstatus);
+          rc = 0;
+          goto cleanup;
+        }
+      }
+      saved_errno = errno;
+      goto cleanup;
+    }
+    pfds[i].fd = pfd;
+  }
+
+  for (;;) {
+    int prc = poll(pfds, (nfds_t)n_pids, -1);
+    if (prc < 0) {
+      if (errno == EINTR) continue;
+      saved_errno = errno;
+      goto cleanup;
+    }
+    for (int i = 0; i < n_pids; i++) {
+      if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+        int wstatus = 0;
+        pid_t w;
+        do {
+          w = waitpid(pids[i], &wstatus, 0);
+        } while (w < 0 && errno == EINTR);
+        if (w < 0) {
+          saved_errno = errno;
+          goto cleanup;
+        }
+        *out_pid = pids[i];
+        *out_code = normalize_wstatus(wstatus);
+        rc = 0;
+        goto cleanup;
+      }
+    }
+  }
+
+cleanup:
+  for (int i = 0; i < n_pids; i++) {
+    if (pfds[i].fd >= 0) close(pfds[i].fd);
+  }
+  if (pfds != stack_pfds) free(pfds);
+  if (rc < 0) errno = saved_errno;
+  return rc;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Slice B: uid/gid drop, capabilities, sockets, namespaces, seccomp, cgroup */
 
@@ -502,15 +589,80 @@ static int write_proc_str(const char *path, const char *str) {
   return 0;
 }
 
-int kline_uidgid(uint32_t uid, uint32_t gid) {
+static int kline_apply_kept_caps(const int *keep_caps, int n_keep) {
+  struct __user_cap_header_struct hdr;
+  struct __user_cap_data_struct data[2];
+  memset(&hdr, 0, sizeof(hdr));
+  memset(data, 0, sizeof(data));
+  hdr.version = _LINUX_CAPABILITY_VERSION_3;
+  hdr.pid = 0;
+
+  if (syscall(__NR_capget, &hdr, data) < 0) return -1;
+
+  uint64_t keep_mask = 0;
+  for (int i = 0; i < n_keep; i++) {
+    if (keep_caps[i] >= 0 && keep_caps[i] < 64) {
+      keep_mask |= (1ULL << keep_caps[i]);
+    }
+  }
+
+  uint32_t lo = (uint32_t)(keep_mask & 0xffffffffULL);
+  uint32_t hi = (uint32_t)(keep_mask >> 32);
+
+  data[0].permitted   &= lo;
+  data[1].permitted   &= hi;
+  data[0].effective    = data[0].permitted;
+  data[1].effective    = data[1].permitted;
+  data[0].inheritable  = data[0].permitted;
+  data[1].inheritable  = data[1].permitted;
+
+  if (syscall(__NR_capset, &hdr, data) < 0) return -1;
+
+  (void)prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
+  for (int i = 0; i < n_keep; i++) {
+    int c = keep_caps[i];
+    if (c >= 0 && c < 64) {
+      uint32_t bit = 1U << (c % 32);
+      if (data[c / 32].permitted & bit) {
+        (void)prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, c, 0, 0);
+      }
+    }
+  }
+  return 0;
+}
+
+int kline_uidgid(uint32_t uid, uint32_t gid, const int *keep_caps, int n_keep) {
+  int preserving = (keep_caps != NULL && n_keep > 0);
+  if (preserving) {
+    if (prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0) < 0) return -1;
+  }
+
   if (setgroups(0, NULL) < 0) {
     /* Inside a rootless userns with /proc/self/setgroups=deny, setgroups returns EPERM. */
     if (!(errno == EPERM && getuid() == (uid_t)uid && getgid() == (gid_t)gid)) {
+      int saved = errno;
+      if (preserving) (void)prctl(PR_SET_KEEPCAPS, 0, 0, 0, 0);
+      errno = saved;
       return -1;
     }
   }
-  if (setresgid((gid_t)gid, (gid_t)gid, (gid_t)gid) < 0) return -1;
-  if (setresuid((uid_t)uid, (uid_t)uid, (uid_t)uid) < 0) return -1;
+  if (setresgid((gid_t)gid, (gid_t)gid, (gid_t)gid) < 0) {
+    int saved = errno;
+    if (preserving) (void)prctl(PR_SET_KEEPCAPS, 0, 0, 0, 0);
+    errno = saved;
+    return -1;
+  }
+  if (setresuid((uid_t)uid, (uid_t)uid, (uid_t)uid) < 0) {
+    int saved = errno;
+    if (preserving) (void)prctl(PR_SET_KEEPCAPS, 0, 0, 0, 0);
+    errno = saved;
+    return -1;
+  }
+
+  if (preserving) {
+    (void)prctl(PR_SET_KEEPCAPS, 0, 0, 0, 0);
+    if (kline_apply_kept_caps(keep_caps, n_keep) < 0) return -1;
+  }
   return 0;
 }
 
@@ -543,45 +695,7 @@ int kline_cap_drop(const int *keep_caps, int n_keep) {
     }
   }
 
-  struct __user_cap_header_struct hdr;
-  struct __user_cap_data_struct data[2];
-  memset(&hdr, 0, sizeof(hdr));
-  memset(data, 0, sizeof(data));
-  hdr.version = _LINUX_CAPABILITY_VERSION_3;
-  hdr.pid = 0;
-
-  if (syscall(__NR_capget, &hdr, data) < 0) return -1;
-
-  uint64_t keep_mask = 0;
-  for (int i = 0; i < n_keep; i++) {
-    if (keep_caps[i] >= 0 && keep_caps[i] < 64) {
-      keep_mask |= (1ULL << keep_caps[i]);
-    }
-  }
-
-  uint32_t lo = (uint32_t)(keep_mask & 0xffffffffULL);
-  uint32_t hi = (uint32_t)(keep_mask >> 32);
-
-  data[0].permitted   &= lo;
-  data[1].permitted   &= hi;
-  data[0].effective   &= lo;
-  data[1].effective   &= hi;
-  data[0].inheritable  = data[0].permitted;
-  data[1].inheritable  = data[1].permitted;
-
-  if (syscall(__NR_capset, &hdr, data) < 0) return -1;
-
-  (void)prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
-  for (int i = 0; i < n_keep; i++) {
-    int c = keep_caps[i];
-    if (c >= 0 && c < 64) {
-      uint32_t bit = 1U << (c % 32);
-      if (data[c / 32].permitted & bit) {
-        (void)prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, c, 0, 0);
-      }
-    }
-  }
-  return 0;
+  return kline_apply_kept_caps(keep_caps, n_keep);
 }
 
 int kline_listen_tcp(const char *host, uint16_t port, int backlog) {
@@ -1003,6 +1117,49 @@ int kline_seccomp_profile(int profile_id) {
 /* ------------------------------------------------------------------------- */
 /* Audited seccomp_unotify runtime denial capture (cold-path only)           */
 
+/*
+ * Relocate an internal CLOEXEC fd away from low user-script fd numbers (0..31)
+ * while staying within the process's RLIMIT_NOFILE soft limit.
+ * If relocation succeeds, closes `fd` and returns the new fd; otherwise
+ * returns `fd` unchanged (never fails on valid `fd`).
+ */
+int kline_relocate_high_cloexec(int fd) {
+  if (fd < 0) return fd;
+  struct rlimit rl;
+  int top = 1020;
+  if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+    if (rl.rlim_cur <= 40) return fd;
+    if (rl.rlim_cur - 4 < (rlim_t)top) {
+      top = (int)(rl.rlim_cur - 4);
+    }
+  }
+  for (int cand = top; cand >= 32; cand--) {
+    if (cand == fd) continue;
+    if (fcntl(cand, F_GETFD) < 0 && errno == EBADF) {
+      int nfd = dup3(fd, cand, O_CLOEXEC);
+      if (nfd >= 0) {
+        close(fd);
+        return nfd;
+      }
+    }
+  }
+  return fd;
+}
+
+/*
+ * Duplicate an internal CLOEXEC fd to an unused slot (preferring a high slot)
+ * WITHOUT closing `fd`, so the caller may safely close or dup2 over `fd`.
+ */
+int kline_dup_cloexec_preserve(int fd) {
+  if (fd < 0) {
+    errno = EBADF;
+    return -1;
+  }
+  int duped = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+  if (duped < 0) return -1;
+  return kline_relocate_high_cloexec(duped);
+}
+
 int kline_socketpair_cloexec(int *out_sv0, int *out_sv1) {
   int sv[2] = {-1, -1};
   if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) < 0) {
@@ -1049,7 +1206,14 @@ int kline_send_fd(int sock_fd, int fd_to_send) {
   return (rc < 0) ? -1 : 0;
 }
 
-static int kline_recv_fd(int sock_fd) {
+/*
+ * Non-blocking receive of one SCM_RIGHTS fd over SOCK_SEQPACKET.
+ * Returns:
+ *   1  if an fd was received (stored in *out_fd)
+ *   0  if no message is currently queued (EAGAIN/EWOULDBLOCK)
+ *  -1  on peer EOF or fatal error
+ */
+static int kline_recv_fd_nb(int sock_fd, int *out_fd) {
   char dummy = 0;
   struct iovec iov;
   iov.iov_base = &dummy;
@@ -1070,9 +1234,13 @@ static int kline_recv_fd(int sock_fd) {
 
   ssize_t rc;
   do {
-    rc = recvmsg(sock_fd, &msg, MSG_CMSG_CLOEXEC);
+    rc = recvmsg(sock_fd, &msg, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
   } while (rc < 0 && errno == EINTR);
-  if (rc <= 0) {
+  if (rc < 0) {
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+    return -1;
+  }
+  if (rc == 0) {
     return -1;
   }
 
@@ -1081,10 +1249,13 @@ static int kline_recv_fd(int sock_fd) {
         cmsg->cmsg_len >= CMSG_LEN(sizeof(int))) {
       int fd = -1;
       memcpy(&fd, CMSG_DATA(cmsg), sizeof(int));
-      return fd;
+      if (fd >= 0) {
+        *out_fd = fd;
+        return 1;
+      }
     }
   }
-  return -1;
+  return 0;
 }
 
 static const char *kline_syscall_name(int nr) {
@@ -1406,10 +1577,32 @@ static void handle_seccomp_notif(int notif_fd, int out_fd, int *event_count) {
 #endif
 
 /*
- * Supervise child `pid` while simultaneously receiving an optional seccomp
- * user-notification listener fd over `sock_fd` and recording runtime denials
+ * Supervise child `pid` while simultaneously receiving any number of seccomp
+ * user-notification listener fds over `sock_fd` (from the main process and/or
+ * sandboxed sub-blocks like `guard`/`defer`) and recording runtime denials
  * into `out_fd`. Always reaps `pid` and stores normalized exit code in *out_code.
  */
+#define KLINE_MAX_AUDIT_NOTIFS 64
+
+static void drain_audit_sock(int sock_fd, int *sock_open, int *notif_fds, int *n_notifs) {
+  while (*sock_open) {
+    int rfd = -1;
+    int st = kline_recv_fd_nb(sock_fd, &rfd);
+    if (st == 1) {
+      if (*n_notifs < KLINE_MAX_AUDIT_NOTIFS) {
+        notif_fds[(*n_notifs)++] = rfd;
+      } else {
+        close(rfd);
+      }
+    } else if (st == 0) {
+      break;
+    } else {
+      *sock_open = 0;
+      break;
+    }
+  }
+}
+
 int kline_wait_pid_audited(pid_t pid, int sock_fd, int out_fd, int *out_code) {
   int pfd = (int)syscall(__NR_pidfd_open, pid, 0);
   if (pfd < 0) {
@@ -1422,12 +1615,13 @@ int kline_wait_pid_audited(pid_t pid, int sock_fd, int out_fd, int *out_code) {
     return -1;
   }
 
-  int notif_fd = -1;
+  int notif_fds[KLINE_MAX_AUDIT_NOTIFS];
+  int n_notifs = 0;
   int sock_open = (sock_fd >= 0);
   int event_count = 0;
 
   for (;;) {
-    struct pollfd pfds[3];
+    struct pollfd pfds[2 + KLINE_MAX_AUDIT_NOTIFS];
     nfds_t nfds = 0;
 
     pfds[nfds].fd = pfd;
@@ -1444,10 +1638,9 @@ int kline_wait_pid_audited(pid_t pid, int sock_fd, int out_fd, int *out_code) {
       nfds++;
     }
 
-    int notif_idx = -1;
-    if (notif_fd >= 0) {
-      notif_idx = (int)nfds;
-      pfds[nfds].fd = notif_fd;
+    int notif_base = (int)nfds;
+    for (int i = 0; i < n_notifs; i++) {
+      pfds[nfds].fd = notif_fds[i];
       pfds[nfds].events = POLLIN;
       pfds[nfds].revents = 0;
       nfds++;
@@ -1457,35 +1650,63 @@ int kline_wait_pid_audited(pid_t pid, int sock_fd, int out_fd, int *out_code) {
     if (prc < 0) {
       if (errno == EINTR) continue;
       int saved = errno;
-      if (notif_fd >= 0) close(notif_fd);
+      for (int i = 0; i < n_notifs; i++) close(notif_fds[i]);
       close(pfd);
       errno = saved;
       return -1;
     }
 
-    if (sock_idx >= 0 && (pfds[sock_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
-      int rfd = kline_recv_fd(sock_fd);
-      if (rfd >= 0) {
-        if (notif_fd >= 0) close(notif_fd);
-        notif_fd = rfd;
+    if (sock_idx >= 0) {
+      short rev = pfds[sock_idx].revents;
+      if (rev & POLLIN) {
+        drain_audit_sock(sock_fd, &sock_open, notif_fds, &n_notifs);
+      } else if (rev & (POLLHUP | POLLERR)) {
+        sock_open = 0;
       }
-      sock_open = 0;
     }
 
 #if defined(SECCOMP_IOCTL_NOTIF_RECV) && defined(SECCOMP_IOCTL_NOTIF_SEND) && defined(SECCOMP_USER_NOTIF_FLAG_CONTINUE)
-    if (notif_idx >= 0 && (pfds[notif_idx].revents & POLLIN)) {
-      handle_seccomp_notif(notif_fd, out_fd, &event_count);
+    int w = 0;
+    for (int i = 0; i < n_notifs; i++) {
+      short rev = (i < (int)nfds - notif_base) ? pfds[notif_base + i].revents : 0;
+      if (rev & POLLIN) {
+        handle_seccomp_notif(notif_fds[i], out_fd, &event_count);
+      }
+      if (rev & (POLLHUP | POLLERR)) {
+        close(notif_fds[i]);
+      } else {
+        notif_fds[w++] = notif_fds[i];
+      }
     }
-    if (notif_idx >= 0 && (pfds[notif_idx].revents & (POLLHUP | POLLERR))) {
-      close(notif_fd);
-      notif_fd = -1;
-    }
+    n_notifs = w;
 #endif
 
     if (pfds[0].revents & POLLIN) {
+      /* Perform one final non-blocking drain in case a notification arrived
+         just before child exit. */
+      if (sock_open) {
+        drain_audit_sock(sock_fd, &sock_open, notif_fds, &n_notifs);
+      }
+#if defined(SECCOMP_IOCTL_NOTIF_RECV) && defined(SECCOMP_IOCTL_NOTIF_SEND) && defined(SECCOMP_USER_NOTIF_FLAG_CONTINUE)
+      if (n_notifs > 0) {
+        struct pollfd drain_pfds[KLINE_MAX_AUDIT_NOTIFS];
+        for (int i = 0; i < n_notifs; i++) {
+          drain_pfds[i].fd = notif_fds[i];
+          drain_pfds[i].events = POLLIN;
+          drain_pfds[i].revents = 0;
+        }
+        if (poll(drain_pfds, (nfds_t)n_notifs, 0) > 0) {
+          for (int i = 0; i < n_notifs; i++) {
+            if (drain_pfds[i].revents & POLLIN) {
+              handle_seccomp_notif(notif_fds[i], out_fd, &event_count);
+            }
+          }
+        }
+      }
+#endif
       int wstatus = 0;
       while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
-      if (notif_fd >= 0) close(notif_fd);
+      for (int i = 0; i < n_notifs; i++) close(notif_fds[i]);
       close(pfd);
       *out_code = normalize_wstatus(wstatus);
       return 0;
