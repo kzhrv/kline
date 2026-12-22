@@ -58,6 +58,7 @@ library
     Kline.Frontend.Check
     Kline.Frontend.Lower
     Kline.Hooks
+    Kline.Repl
   build-depends:
     , base        >= 4.19 && < 5
     , bytestring  >= 0.11 && < 0.13
@@ -95,5 +96,6 @@ test-suite kline-test
     , filepath
     , kline
     , mtl
+    , process
     , text
     , unix

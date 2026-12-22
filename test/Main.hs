@@ -4,11 +4,13 @@ import Control.Monad (when)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
-import System.Directory (createDirectoryIfMissing, removeDirectoryRecursive)
+import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getCurrentDirectory, removeDirectoryRecursive, setCurrentDirectory)
 import System.Exit (ExitCode (..), exitWith)
 import System.FilePath ((</>))
 import System.IO (hFlush, hPutStrLn, stderr, stdout)
+import System.Posix.Env (getEnv)
 import System.Posix.Process (ProcessStatus (..), exitImmediately, forkProcess, getProcessID, getProcessStatus)
+import System.Process (readProcessWithExitCode)
 
 import System.Posix.Types (Fd (..))
 import Kline
@@ -27,6 +29,19 @@ import Kline.Hooks
   , loadModuleFile
   , runStageWithHooks
   , selectHooks
+  )
+import Kline.Repl
+  ( ExportMode (..)
+  , ReplState (..)
+  , ReplStepResult (..)
+  , ScopeFrame (..)
+  , cleanupReplState
+  , defaultReplConfig
+  , formatPrompt
+  , initReplState
+  , renderExportScript
+  , replEvalLine
+  , summarizeScopeTags
   )
 
 -- ---------------------------------------------------------------------------
@@ -1662,6 +1677,200 @@ testHardening = do
   pure ([rRlimClamp, rCapKeep] ++ rTypestateChecks ++ [rAudClose, rAudMulti, rParSpawn, rLexParse, rSimRo, rPlanRt, rMetaEsc])
 
 -- ---------------------------------------------------------------------------
+-- 18. Statement-level `|` pipeline sugar & Phase 1 Interactive Sandbox REPL
+
+testPipeSugarAndRepl :: IO [TestResult]
+testPipeSugarAndRepl = do
+  p <- getProcessID
+  let tmp = "/tmp/kline-repl-test-" <> show p
+  createDirectoryIfMissing True tmp
+  writeFile (tmp </> "a.txt") "alpha\n"
+  writeFile (tmp </> "b.txt") "beta\n"
+
+  -- 1. Statement-level `|` pipeline sugar in `.kl` proper (Sim + capture + braced stage + strict rejection of bare `{}`)
+  let pipeSimSrc = T.unlines
+        [ "let { GOT = capture { printf \"hi\" | cat | cat } }"
+        , "{ let { TAG = \"ok\" }; printf \"$TAG:$GOT\" } | cat"
+        ]
+  rPipeSim <- case compileSim pipeSimSrc [] defaultMockOS of
+    Right (0, os) ->
+      assertEq "statement-level '|' sugar works in capture, 3-stage pipes, and braced stages"
+        "ok:hi"
+        (simStdout os)
+    other -> pure (Fail "pipe sugar Sim" (show (fmap (\(c, o) -> (c, simStdout o)) other)))
+
+  rBareBraceFail <- expectCheckFail "bare '{ ... }' without '|' is still rejected" "{ echo nope }\n" "unexpected '{'"
+
+  -- Live POSIX 3-stage `|` pipeline
+  let livePipeSrc = "printf 'hello\\n' | tr a-z A-Z | cat\n"
+  rPipePosix <- case parseScript "<pipe-live>" livePipeSrc >>= checkScript of
+    Left d -> pure (Fail "live pipe check" (T.unpack (formatDiag d)))
+    Right c -> do
+      let outFile = tmp </> "pipe-out.txt"
+          src2 = "fd.redir 1 > \"" <> T.pack outFile <> "\"\nprintf 'hello' | tr a-z A-Z | cat\n"
+      c2 <- either (error . T.unpack . formatDiag) pure (parseScript "<pipe-live2>" src2 >>= checkScript)
+      hFlush stdout
+      hFlush stderr
+      cpid <- forkProcess $ do
+        rc <- runPosix [] (lowerScript c2)
+        exitImmediately (if rc == 0 then ExitSuccess else ExitFailure rc)
+      mstat <- getProcessStatus True False cpid
+      got <- readFile outFile
+      assertEq "live POSIX 3-stage '|' pipeline executes cleanly"
+        (Just (Exited ExitSuccess), "HELLO", True)
+        (mstat, got, c /= c2)
+
+  -- 2. REPL: transactional scopes (post-env.clear env.set + revert on pop; post-pivot_root cd)
+  let evalSeq st [] = pure st
+      evalSeq st (ln : rest) = do
+        res <- replEvalLine st ln
+        case res of
+          ReplContinue st' -> evalSeq st' rest
+          ReplExit _ st'   -> pure st'
+
+  let envOut = tmp </> "env-trans.txt"
+      st0 = initReplState False defaultReplConfig
+  st1 <- evalSeq st0
+    [ "scope push clean { env.clear keep=[PATH] }"
+    , "env.set KLINE_TRANS_DEBUG 42"
+    , "sh -c 'printf \"%s\" \"$KLINE_TRANS_DEBUG\" > \"" <> T.pack envOut <> "\"'"
+    ]
+  gotEnvInScope <- readFile envOut
+  hostEnvDuring <- getEnv "KLINE_TRANS_DEBUG"
+  st2 <- evalSeq st1 ["scope pop"]
+  let envPoppedOk = null (rsScopes st2) && rsLastRc st1 == 0
+  rTransEnv <- assertEq "transactional scope: env.set survives env.clear, never leaks to host, reverts on pop"
+    ("42", Nothing, True)
+    (gotEnvInScope, hostEnvDuring, envPoppedOk)
+
+  -- 3. REPL: transactional `cd` inside `pivot_root` scope (would fail ENOENT in host!)
+  let pivWork = tmp </> "piv-work"
+      pivOut  = pivWork </> "pwd.txt"
+  createDirectoryIfMissing True pivWork
+  stPiv <- evalSeq st2
+    [ T.unlines
+        [ "scope push piv {"
+        , "  ns.unshare user mount map_root=false"
+        , "  ns.tmpfs /mnt"
+        , "  ns.bind_ro /usr /mnt/usr"
+        , "  ns.bind_ro /etc /mnt/etc"
+        , "  ns.bind_rw \"" <> T.pack pivWork <> "\" /mnt/sandbox-only-dir"
+        , "  ns.symlink usr/bin /mnt/bin"
+        , "  ns.symlink usr/lib /mnt/lib"
+        , "  ns.symlink usr/lib /mnt/lib64"
+        , "  ns.pivot_root /mnt"
+        , "  ns.remount_ro /"
+        , "}"
+        ]
+    , "cd /sandbox-only-dir"
+    , "sh -c 'pwd > /sandbox-only-dir/pwd.txt'"
+    ]
+  gotPivPwd <- T.strip . T.pack <$> readFile pivOut
+  let pivTags = summarizeScopeTags (rsScopes stPiv)
+  stAfterPiv <- evalSeq stPiv ["scope pop"]
+  rTransPiv <- assertEq "transactional scope: cd /sandbox-only-dir works inside pivot_root without mutating host CWD"
+    (0, "/sandbox-only-dir", True, True)
+    (rsLastRc stPiv, gotPivPwd, "pivot" `elem` pivTags, null (rsScopes stAfterPiv))
+
+  -- 4. REPL: static SecState typestate enforcement across stacked scopes + prompt tags
+  stSecBad <- evalSeq stAfterPiv
+    [ "scope push bad { sec.landlock { ro /usr } }"
+    ]
+  let rejectedBadLL = null (rsScopes stSecBad) && rsLastRc stSecBad == 100
+  stSecGood <- evalSeq stAfterPiv
+    [ "scope push nnp { sec.no_new_privs }"
+    , "scope push box { sec.landlock { ro /etc; rx /usr /lib /lib64; net none }; sec.seccomp profile=hardened }"
+    ]
+  let promptTxt = formatPrompt stSecGood "/home/alice" "/home/alice/proj"
+      promptOk  = T.isInfixOf "kline[nnp/box|nnp+ll+net:none+sc]:~/proj> " promptTxt
+  -- Post-lockdown `scope scratch` MUST be rejected statically!
+  stBadScr <- evalSeq stSecGood ["scope scratch /tmp"]
+  let badScrRejected = length (rsScopes stBadScr) == 2 && rsLastRc stBadScr == 100
+  stSecPop <- evalSeq stSecGood ["scope pop", "scope pop"]
+  rSecPrompt <- assertEq "REPL tracks SecState across stacked scopes, formats live prompt, rejects bad landlock & post-lockdown scratch"
+    (True, True, True, True)
+    (rejectedBadLL, promptOk, badScrRejected, null (rsScopes stSecPop))
+
+  -- 5. REPL: `scope scratch` persists files across 2 separate commands & deletes host dir on pop!
+  let scrTarget = tmp </> "scr-mount"
+  createDirectoryIfMissing True scrTarget
+  stScr <- evalSeq stSecPop
+    [ "scope scratch \"" <> T.pack scrTarget <> "\" myscr"
+    , "touch \"" <> T.pack (scrTarget </> "persisted.txt") <> "\""
+    , "test -f \"" <> T.pack (scrTarget </> "persisted.txt") <> "\""
+    ]
+  let scrRc = rsLastRc stScr
+      scrHostDirs = concatMap sfScratchDirs (rsScopes stScr)
+  scrExistedBeforePop <- case scrHostDirs of
+    (d : _) -> doesDirectoryExist d
+    []      -> pure False
+  stScrPop <- evalSeq stScr ["scope pop"]
+  scrGoneAfterPop <- case scrHostDirs of
+    (d : _) -> not <$> doesDirectoryExist d
+    []      -> pure False
+  rScratch <- assertEq "scope scratch persists files across commands and cleans up host dir on pop"
+    (0, True, True, True)
+    (scrRc, scrExistedBeforePop, scrGoneAfterPop, null (rsScopes stScrPop))
+
+  -- 6. REPL: `scope from-entry` extracts setup prefix only (omitting imperative run) + :export --snapshot vs --replay round-trip!
+  let recFile = tmp </> "recipe.kl"
+  writeFile recFile $ unlines
+    [ "meta { name = \"demo\" }"
+    , "entry build {"
+    , "  env.set FROM_ENTRY yes"
+    , "  sec.no_new_privs"
+    , "  run false"
+    , "  echo should-not-run"
+    , "}"
+    ]
+  let feOut = tmp </> "fe-out.txt"
+  origCwd <- getCurrentDirectory
+  setCurrentDirectory tmp
+  stFe <- evalSeq stScrPop
+    [ "let { FILES = fs.glob \"*.txt\" }"
+    , "scope from-entry \"" <> T.pack recFile <> "\" build"
+    , "sh -c 'printf \"%s:%s\" \"$FROM_ENTRY\" \"$1\" > \"" <> T.pack feOut <> "\"' _ @FILES"
+    ]
+  setCurrentDirectory origCwd
+  feGot <- readFile feOut
+  let expSnap   = renderExportScript ExportSnapshot stFe
+      expReplay = renderExportScript ExportReplay stFe
+      snapChecks   = either (const False) (const True) (parseScript "<snap>" expSnap >>= checkScript)
+      replayChecks = either (const False) (const True) (parseScript "<replay>" expReplay >>= checkScript)
+  cleanupReplState stFe
+  rFromEntryExport <- assertEq "scope from-entry extracts setup prefix only & :export --snapshot/--replay produce valid .kl"
+    (0, True, True, True, True, True)
+    ( rsLastRc stFe
+    , "yes:" `T.isPrefixOf` T.pack feGot
+    , snapChecks && not (T.isInfixOf "fs.glob" expSnap) && T.isInfixOf "env.set FROM_ENTRY yes" expSnap
+    , replayChecks && T.isInfixOf "fs.glob" expReplay && T.isInfixOf "env.set FROM_ENTRY yes" expReplay
+    , T.isInfixOf "sec.no_new_privs" expSnap
+    , not (T.isInfixOf "false" expSnap)
+    )
+
+  -- 7. Live `kline` CLI: `kline check -` (stdin pipe!) and `kline repl` with `:audit` (seccomp_unotify!)
+  let klineBin = "dist-newstyle/build/x86_64-linux/ghc-9.10.3/kline-0.1.0.0/x/kline/build/kline/kline"
+  (ecChk, outChk, _) <- readProcessWithExitCode klineBin ["check", "-"] "printf hi | cat\n"
+  let replScript = unlines
+        [ "scope push aud { sec.no_new_privs; sec.seccomp profile=hardened }"
+        , ":audit python3 -c 'import ctypes; ctypes.CDLL(None).syscall(425, 1, 0)'"
+        , "echo \"still-alive:$LAST_RC\""
+        , ":quit"
+        ]
+  (ecRepl, outRepl, _) <- readProcessWithExitCode klineBin ["repl"] replScript
+  rCliRepl <- assertTrue "kline check - reads stdin pipe & kline repl :audit captures io_uring_setup while shell stays alive"
+    ( ecChk == ExitSuccess
+        && "<stdin>: ok" `T.isInfixOf` T.pack outChk
+        && ecRepl == ExitSuccess
+        && "io_uring_setup" `T.isInfixOf` T.pack outRepl
+        && "still-alive:0" `T.isInfixOf` T.pack outRepl
+    )
+    ("ecChk=" <> show ecChk <> " outChk=" <> outChk <> " ecRepl=" <> show ecRepl <> " outRepl=" <> outRepl)
+
+  removeDirectoryRecursive tmp
+  pure [rPipeSim, rBareBraceFail, rPipePosix, rTransEnv, rTransPiv, rSecPrompt, rScratch, rFromEntryExport, rCliRepl]
+
+-- ---------------------------------------------------------------------------
 -- Main
 
 main :: IO ()
@@ -1684,6 +1893,7 @@ main = do
     , testPivotRootAndMounts
     , testSeccompUnotifyAudit
     , testHardening
+    , testPipeSugarAndRepl
     ]
   let failures = [ (n, m) | Fail n m <- results ]
       passed   = length [ () | Pass _ <- results ]

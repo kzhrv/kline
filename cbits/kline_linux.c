@@ -1788,3 +1788,90 @@ int kline_cgroup_kill(const char *cg_dir) {
   if (rc < 0) errno = saved;
   return rc;
 }
+
+/* ---------------------------------------------------------------------------
+ * Interactive foreground TTY & process-group helpers (Phase 1 REPL)
+ * --------------------------------------------------------------------------- */
+
+static int kline_tty_saved = 0;
+static pid_t kline_saved_pgrp = -1;
+static struct sigaction kline_sa_int;
+static struct sigaction kline_sa_quit;
+static struct sigaction kline_sa_tstp;
+static struct sigaction kline_sa_ttin;
+static struct sigaction kline_sa_ttou;
+
+static void set_sig_disp(int sig, void (*handler)(int), struct sigaction *old_sa) {
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = handler;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0;
+  (void)sigaction(sig, &sa, old_sa);
+}
+
+int kline_tty_init_shell(void) {
+  if (!isatty(STDIN_FILENO)) {
+    return 0;
+  }
+  pid_t fg = tcgetpgrp(STDIN_FILENO);
+  if (!kline_tty_saved) {
+    kline_saved_pgrp = fg;
+    set_sig_disp(SIGINT,  SIG_IGN, &kline_sa_int);
+    set_sig_disp(SIGQUIT, SIG_IGN, &kline_sa_quit);
+    set_sig_disp(SIGTSTP, SIG_IGN, &kline_sa_tstp);
+    set_sig_disp(SIGTTIN, SIG_IGN, &kline_sa_ttin);
+    set_sig_disp(SIGTTOU, SIG_IGN, &kline_sa_ttou);
+    kline_tty_saved = 1;
+  }
+  /* Best-effort own process group (fails with EPERM if already session leader). */
+  (void)setpgid(0, 0);
+  (void)tcsetpgrp(STDIN_FILENO, getpgrp());
+  return 1;
+}
+
+int kline_tty_restore_shell(void) {
+  if (!kline_tty_saved) {
+    return 0;
+  }
+  if (kline_saved_pgrp > 0 && isatty(STDIN_FILENO)) {
+    (void)tcsetpgrp(STDIN_FILENO, kline_saved_pgrp);
+  }
+  (void)sigaction(SIGINT,  &kline_sa_int,  NULL);
+  (void)sigaction(SIGQUIT, &kline_sa_quit, NULL);
+  (void)sigaction(SIGTSTP, &kline_sa_tstp, NULL);
+  (void)sigaction(SIGTTIN, &kline_sa_ttin, NULL);
+  (void)sigaction(SIGTTOU, &kline_sa_ttou, NULL);
+  kline_tty_saved = 0;
+  kline_saved_pgrp = -1;
+  return 0;
+}
+
+int kline_tty_setup_child(int allow_tstp) {
+  (void)setpgid(0, 0);
+  if (isatty(STDIN_FILENO)) {
+    (void)tcsetpgrp(STDIN_FILENO, getpid());
+  }
+  set_sig_disp(SIGINT,  SIG_DFL, NULL);
+  set_sig_disp(SIGQUIT, SIG_DFL, NULL);
+  set_sig_disp(SIGTTIN, SIG_DFL, NULL);
+  set_sig_disp(SIGTTOU, SIG_DFL, NULL);
+  set_sig_disp(SIGTSTP, allow_tstp ? SIG_DFL : SIG_IGN, NULL);
+  return 0;
+}
+
+int kline_tty_give_fg(pid_t child_pgid) {
+  if (child_pgid <= 0) return 0;
+  (void)setpgid(child_pgid, child_pgid);
+  if (isatty(STDIN_FILENO)) {
+    (void)tcsetpgrp(STDIN_FILENO, child_pgid);
+  }
+  return 0;
+}
+
+int kline_tty_reclaim_fg(void) {
+  if (isatty(STDIN_FILENO)) {
+    (void)tcsetpgrp(STDIN_FILENO, getpgrp());
+  }
+  return 0;
+}

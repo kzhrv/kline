@@ -11,7 +11,13 @@ module Kline.Backend.Posix
   , PosixCtx (..)
   , AuditEvent (..)
   , runPosix
+  , runPosixForeground
   , runPosixAudited
+  , runPosixAuditedForeground
+  , evalPosixVal
+  , evalPosixList
+  , ttyInitShell
+  , ttyRestoreShell
   , matchGlob
   ) where
 
@@ -20,6 +26,7 @@ import Control.Monad (forM_, void, when)
 import Data.Bits ((.|.))
 import Data.ByteString qualified as BS
 import Data.ByteString.Unsafe (unsafeUseAsCStringLen)
+import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List (nub, sort)
 import Data.Maybe (catMaybes, mapMaybe)
 import Data.Set qualified as Set
@@ -72,7 +79,7 @@ import System.Posix.Types (CPid (..), Fd (..), ProcessID)
 import System.Posix.User (getGroupEntryForName, getUserEntryForName, groupID, userID)
 
 import Kline.Algebra
-import Kline.Cont (Closed)
+import Kline.Cont (Closed, Kline (..), Phase (..))
 import Kline.Types qualified as KT
 
 -- ---------------------------------------------------------------------------
@@ -180,6 +187,30 @@ foreign import ccall unsafe "kline_cgroup_enter"
 foreign import ccall unsafe "kline_cgroup_kill"
   c_cgroup_kill :: CString -> IO CInt
 
+foreign import ccall unsafe "kline_tty_init_shell"
+  c_tty_init_shell :: IO CInt
+
+foreign import ccall unsafe "kline_tty_restore_shell"
+  c_tty_restore_shell :: IO CInt
+
+foreign import ccall unsafe "kline_tty_setup_child"
+  c_tty_setup_child :: CInt -> IO CInt
+
+foreign import ccall unsafe "kline_tty_give_fg"
+  c_tty_give_fg :: CPid -> IO CInt
+
+foreign import ccall unsafe "kline_tty_reclaim_fg"
+  c_tty_reclaim_fg :: IO CInt
+
+-- | Initialize interactive shell TTY ownership & signal isolation. Returns
+-- 'True' when stdin is an interactive terminal.
+ttyInitShell :: IO Bool
+ttyInitShell = (/= 0) <$> c_tty_init_shell
+
+-- | Restore original TTY foreground process group and signal dispositions.
+ttyRestoreShell :: IO ()
+ttyRestoreShell = void c_tty_restore_shell
+
 -- ---------------------------------------------------------------------------
 -- Context & Error handling
 
@@ -219,18 +250,73 @@ runPosix args (Posix action) =
       hPutStrLn stderr ("kline: " <> show ioErr)
       pure 111
 
+-- | Evaluate a single open scalar value computation (e.g., host REPL @let@ RHS)
+-- using the exact @Posix@ backend semantics.
+evalPosixVal :: Kline 'Open Posix (Val Posix) -> IO (Either Int Text)
+evalPosixVal m = do
+  ref <- newIORef Nothing
+  rc <- runPosix [] (runKline m (\(PosixVal t) -> Posix (\_ -> writeIORef ref (Just t) >> pure 0)))
+  if rc /= 0
+    then pure (Left rc)
+    else maybe (Left 111) Right <$> readIORef ref
+
+-- | Evaluate a single open list value computation (e.g., host REPL @fs.glob@ /
+-- @split@) using the exact @Posix@ backend semantics.
+evalPosixList :: Kline 'Open Posix (ListVal Posix) -> IO (Either Int [Text])
+evalPosixList m = do
+  ref <- newIORef Nothing
+  rc <- runPosix [] (runKline m (\(PosixList xs) -> Posix (\_ -> writeIORef ref (Just xs) >> pure 0)))
+  if rc /= 0
+    then pure (Left rc)
+    else maybe (Left 111) Right <$> readIORef ref
+
+-- | Execute a closed @kline@ program in an isolated foreground child with
+-- proper process-group & controlling-TTY handoff (@setpgid@ + @tcsetpgrp@
+-- before any @ns.unshare@ / @execve@), reclaiming TTY ownership on exit.
+runPosixForeground :: Bool -> [Text] -> Closed Posix -> IO Int
+runPosixForeground isTty args (Posix action) = do
+  flushStd
+  parentPid <- getProcessID
+  childPid <- forkProcess $ do
+    when isTty (void (c_tty_setup_child 0))
+    let ctx0 = PosixCtx
+          { posixArgs         = args
+          , posixChainPrefix  = []
+          , posixExpectedPpid = Just parentPid
+          , posixAuditSockFd  = Nothing
+          , posixOfflineNet   = False
+          , posixKeptCaps     = []
+          }
+    code <-
+      (action ctx0
+        `catch` \(ExecFailure prog err) -> do
+          hPutStrLn stderr ("kline: exec " <> prog <> ": " <> show err)
+          pure (if isDoesNotExistError err then 127 else 126))
+        `catch` \(someErr :: SomeException) -> do
+          hPutStrLn stderr ("kline: " <> show someErr)
+          pure 111
+    flushStd
+    exitIntImmediately code
+  when isTty (void (c_tty_give_fg childPid))
+  waitForPid childPid `finally` when isTty (void c_tty_reclaim_fg)
+
 -- | Execute a closed @kline@ program inside an isolated child while capturing
 -- runtime kernel denials via @seccomp_unotify@ (@SECCOMP_FILTER_FLAG_NEW_LISTENER@):
 -- denied @sec.seccomp@ syscalls and offline @net:none@ IPv4/IPv6 @connect()@
 -- attempts are recorded with zero hot-path overhead and zero enforcement bypass.
 runPosixAudited :: [Text] -> Closed Posix -> IO (Int, [AuditEvent])
-runPosixAudited args (Posix action) = do
+runPosixAudited = runPosixAuditedForeground False
+
+-- | Foreground-TTY variant of 'runPosixAudited' for interactive @:audit@
+-- supervision (@SIGTSTP@ disabled in child so @pidfd@ never blocks on stop).
+runPosixAuditedForeground :: Bool -> [Text] -> Closed Posix -> IO (Int, [AuditEvent])
+runPosixAuditedForeground isTty args (Posix action) = do
   alloca $ \sv0Ptr ->
     alloca $ \sv1Ptr -> do
       spRc <- c_socketpair_cloexec sv0Ptr sv1Ptr
       if spRc < 0
         then do
-          c <- runPosix args (Posix (\ctx -> spawnChild (Posix action) ctx >>= waitForPid))
+          c <- runPosixForeground isTty args (Posix action)
           pure (c, [])
         else do
           sv0 <- peek sv0Ptr
@@ -240,6 +326,7 @@ runPosixAudited args (Posix action) = do
           flushStd
           parentPid <- getProcessID
           childPid <- forkProcess $ do
+            when isTty (void (c_tty_setup_child 0))
             closeIfOpen sv0
             closeIfOpen audFd
             sv1High <- c_relocate_high_cloexec sv1
@@ -262,6 +349,7 @@ runPosixAudited args (Posix action) = do
             flushStd
             exitIntImmediately code
           closeIfOpen sv1
+          when isTty (void (c_tty_give_fg childPid))
           (do
               exitCode <- alloca $ \codePtr -> do
                 wrc <- c_wait_pid_audited childPid sv0 audFd codePtr
@@ -276,6 +364,7 @@ runPosixAudited args (Posix action) = do
                   pure (nub (parseAuditEvents bs))
               pure (exitCode, events))
             `finally` do
+              when isTty (void c_tty_reclaim_fg)
               closeIfOpen sv0
               when (audFd >= 0) (ignoreIO (closeFd (Fd audFd)))
 

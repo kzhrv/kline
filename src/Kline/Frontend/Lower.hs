@@ -6,10 +6,21 @@
 -- emit undelimited terminal @exec@/@exit@ operations (while still permitting
 -- delimited child blocks such as @guard@/@capture@/@defer@ via 'KlineTerm').
 module Kline.Frontend.Lower
-  ( lowerScript
+  ( LowerEnv (..)
+  , emptyLowerEnv
+  , putScalar
+  , putList
+  , lowerScript
   , lowerClosed
+  , lowerClosedM
+  , lowerWithPrefix
+  , lowerOpenSeq
   , lowerPrefix
   , lowerPrefixScript
+  , lowerVal
+  , lowerList
+  , lowerScalarRhs
+  , lowerListRhs
   ) where
 
 import Data.Map.Strict (Map)
@@ -41,6 +52,12 @@ lowerScript prog = closed $ do
 -- | Lower a closed block under an existing lexical environment.
 lowerClosed :: KlineTerm r => LowerEnv r -> CheckedClosed -> Closed r
 lowerClosed env prog = closed (lowerClosedM env prog)
+
+-- | Lower a prefix sequence followed by a closed command under an existing
+-- lexical environment (used by interactive scopes, @:plan@, @:audit@, and @:export@).
+lowerWithPrefix :: KlineTerm r => LowerEnv r -> [CheckedOpen] -> CheckedClosed -> Closed r
+lowerWithPrefix env0 prefixOps prog = closed $
+  lowerOpenSeq env0 prefixOps (\env1 -> lowerClosedM env1 prog)
 
 lowerClosedM :: KlineTerm r => LowerEnv r -> CheckedClosed -> Kline 'Closed r Void
 lowerClosedM env (CheckedClosed opens term) =

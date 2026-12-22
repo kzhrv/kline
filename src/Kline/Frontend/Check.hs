@@ -23,9 +23,16 @@ module Kline.Frontend.Check
   , CheckedTerm (..)
   , CheckedClosed (..)
   , CheckedModule (..)
+  , CheckEnv (..)
+  , initialEnv
+  , initialSecState
+  , secStateAfterOpens
   , checkScript
   , checkModule
   , checkPrefixScript
+  , checkOpenSeq
+  , checkClosed
+  , checkLetBindings
   , selectEntry
   ) where
 
@@ -99,6 +106,54 @@ joinSec a b = SecState
   , secSeccomped    = secSeccomped a && secSeccomped b
   , secMountBlocked = secMountBlocked a || secMountBlocked b
   }
+
+-- | Replay the monotonic Linux security typestate transition of a checked open
+-- sequence (used e.g. by interactive @scope from-entry@).
+secStateAfterOpens :: SecState -> [CheckedOpen] -> SecState
+secStateAfterOpens = foldl step
+  where
+    step sec = \case
+      ONoNewPrivs ->
+        sec { secNoNewPrivs = True }
+      OLandlock rules ->
+        let hasNetNone = any (\case LLNetNone -> True; _ -> False) rules
+            hasTcpBind = any (\case LLNet LLBindTcp _ -> True; _ -> False) rules
+        in sec
+          { secLandlocked = True
+          , secNetDenied  = secNetDenied sec || (hasNetNone && not hasTcpBind)
+          }
+      OUidGid _ _ ->
+        sec { secPriv = PrivUnpriv, secUserNsCaps = False }
+      OCapDrop keep ->
+        sec
+          { secKeptNetBind = (secPriv sec == PrivNormal || secHasNetNs sec) && (CapNetBindService `elem` keep)
+          , secUserNsCaps  = False
+          , secCapsDropped = CapSysAdmin `notElem` keep
+          }
+      OSeccomp spec ->
+        let blocksMount = case spec of
+              SeccompByProfile SeccompHardened -> True
+              _                                -> False
+        in sec
+          { secSeccomped    = True
+          , secMountBlocked = secMountBlocked sec || blocksMount
+          }
+      OUnshare nss _ ->
+        let enteredUser = NsUser `elem` nss
+        in sec
+          { secHasUtsNs    = secHasUtsNs sec || (NsUts `elem` nss)
+          , secHasMountNs  = secHasMountNs sec || (NsMount `elem` nss)
+          , secHasNetNs    = secHasNetNs sec || (NsNet `elem` nss)
+          , secUserNsCaps  = if enteredUser then True else secUserNsCaps sec
+          , secCapsDropped = if enteredUser then False else secCapsDropped sec
+          }
+      OSplice _ thn els ->
+        joinSec (secStateAfterOpens sec thn) (secStateAfterOpens sec els)
+      OSpliceMatch _ arms def ->
+        foldl (\acc (_, ops) -> joinSec acc (secStateAfterOpens sec ops))
+          (secStateAfterOpens sec def)
+          arms
+      _ -> sec
 
 data CheckedVal
   = CValLit !Text

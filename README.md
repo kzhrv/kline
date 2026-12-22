@@ -49,9 +49,12 @@ fd.close 5..
   - Named `entry <name> { ... }` blocks sharing top-level `meta` and `def` thunks.
   - Recursive `include <path>` with cycle detection and `hooks.d/*.kl` orchestration (`runStageWithHooks`) enforcing `Kline 'Open` (`Prefix`) on `env:*` hooks and `Closed` on `pre:`/`post:`/`finally:` hooks.
 - **Three pluggable backends sharing the same `Cont` core:**
-  - `Kline.Backend.Posix` — fuses all `K -> K` ops in-process and **vanishes via `execve()`** on `exec`.
+  - `Kline.Backend.Posix` — fuses all `K -> K` ops in-process and **vanishes via `execve()`** on `exec`, with cold-path `seccomp_unotify` denial capture (`runPosixAudited`).
   - `Kline.Backend.Sim` — pure, deterministic mock OS for testing continuation and sandbox laws.
-  - `Kline.Backend.Plan` — static dry-run continuation visualizer.
+  - `Kline.Backend.Plan` — canonical, round-trippable `.kl` continuation visualizer.
+- **Interactive sandbox & supervision REPL (`Kline.Repl`):**
+  - Transactional `Prefix` scope stack (`scope push`, `scope pop`, `scope scratch`, `scope load`, `scope from-entry`), where `cd`/`env.set`/`umask`/`let` append to the top frame (surviving `env.clear` and working inside `ns.pivot_root`) and revert cleanly on `scope pop`.
+  - Live `SecState` in the prompt (`kline[sandbox|nnp+ll+net:none+sc]:~/proj>`), foreground TTY process-group handoff, statement-level `|` pipelines, built-in `:load`, `:plan`, `:audit` (`seccomp_unotify`), and lossless `:export [--snapshot|--replay]`.
 
 ## Usage
 
@@ -59,8 +62,9 @@ fd.close 5..
 cabal build
 cabal test
 
+cabal run kline -- repl
 cabal run kline -- check examples/sandbox.kl
-cabal run kline -- plan  examples/sandbox.kl
+cabal run kline -- plan  examples/sandbox.kl | kline check -
 cabal run kline -- run   examples/sandbox.kl
 
 cabal run kline -- meta         examples/recipe.kl

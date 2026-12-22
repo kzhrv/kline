@@ -121,6 +121,7 @@ isStmtEnd :: Token -> Bool
 isStmtEnd TokSep    = True
 isStmtEnd TokRBrace = True
 isStmtEnd TokEOF    = True
+isStmtEnd TokPipe   = True
 isStmtEnd _         = False
 
 spanJoin :: Span -> Span -> Span
@@ -157,6 +158,45 @@ parseStmtsUntil stop = do
 
 parseStmt :: P (Located Stmt)
 parseStmt = do
+  t0 <- peek
+  case locVal t0 of
+    TokLBrace -> do
+      blk <- parseBlock
+      t1 <- peek
+      case locVal t1 of
+        TokPipe -> do
+          rest <- parsePipeTail
+          pure (Located (locSpan t0) (StmtPipe Nothing (blk : rest)))
+        _ -> failAt (locSpan t0) "unexpected '{' (use 'guard { ... }' or follow with '|')"
+    _ -> do
+      s1 <- parseSingleStmt
+      t1 <- peek
+      case locVal t1 of
+        TokPipe -> do
+          rest <- parsePipeTail
+          pure (Located (locSpan s1) (StmtPipe Nothing ([s1] : rest)))
+        _ -> pure s1
+
+parsePipeStage :: P [Located Stmt]
+parsePipeStage = do
+  t <- peek
+  case locVal t of
+    TokLBrace -> parseBlock
+    _         -> (: []) <$> parseSingleStmt
+
+parsePipeTail :: P [[Located Stmt]]
+parsePipeTail = do
+  t <- peek
+  case locVal t of
+    TokPipe -> do
+      _ <- next
+      skipSeps
+      stage <- parsePipeStage
+      (stage :) <$> parsePipeTail
+    _ -> pure []
+
+parseSingleStmt :: P (Located Stmt)
+parseSingleStmt = do
   t <- peek
   case locVal t of
     TokWord w -> case w of
