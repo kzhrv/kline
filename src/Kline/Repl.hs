@@ -21,10 +21,12 @@ module Kline.Repl
   , JobStatus (..)
   , JobEntry (..)
   , ReplConfig (..)
+  , StepConfig (..)
   , ExportMode (..)
   , ReplStepResult (..)
   , ReplState (..)
   , defaultReplConfig
+  , defaultStepConfig
   , initReplState
   , cleanupReplState
   , effectiveScopeCwd
@@ -34,14 +36,16 @@ module Kline.Repl
   , stripTrailingBg
   , reapJobs
   , renderExportScript
+  , resolveModuleSteps
   , replEvalLine
   , runRepl
+  , runStep
   ) where
 
-import Control.Exception (IOException, bracket, try)
+import Control.Exception (IOException, bracket, finally, try)
 import Control.Monad (forM_, unless, void, when)
 import Data.Char (isSpace)
-import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (sortOn)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -60,12 +64,13 @@ import System.Directory
   , setCurrentDirectory
   )
 import System.FilePath (normalise, (</>))
-import System.IO (hIsEOF, stderr, stdin)
+import System.IO (hFlush, hIsEOF, stderr, stdin, stdout)
 import System.IO.Error (isAlreadyExistsError)
 import System.Posix.Directory qualified as PosixDir
 import System.Posix.Env (setEnv, unsetEnv)
 import System.Posix.Files (setFileCreationMask)
 import System.Posix.Process (getProcessID)
+import System.Posix.Signals (sigTERM, signalProcessGroup)
 import System.Posix.Types (ProcessID)
 
 import Kline.Algebra (KlineOpen (..), KlineTerm (..), lit, litList)
@@ -122,11 +127,11 @@ import Kline.Frontend.Lower
   , putList
   , putScalar
   )
-import Kline.Frontend.Meta (Meta)
+import Kline.Frontend.Meta (Meta, metaTextList)
 import Kline.Frontend.Parser (parseScript)
 import Kline.Frontend.Span (Diag, Located (..), Pos (..), Span (..), formatDiag)
 import Kline.Hooks (loadModuleFile, loadScriptFile)
-import Kline.Repl.Complete (completeAt, computeLiveHint)
+import Kline.Repl.Complete (CompletionResult (..), LiveHint (..), completeAt, computeLiveHint)
 import Kline.Repl.LineEdit
   ( History
   , LineEditHooks (..)
@@ -166,6 +171,20 @@ defaultReplConfig = ReplConfig
   { rcInitialModule = Nothing
   , rcInitialScope  = Nothing
   , rcBanner        = Nothing
+  }
+
+-- | Configuration for standalone @kline step@ execution.
+data StepConfig = StepConfig
+  { scModule  :: !(FilePath, CheckedModule)
+  , scEntries :: ![Text]
+  , scOpMode  :: !Bool
+  }
+
+defaultStepConfig :: (FilePath, CheckedModule) -> StepConfig
+defaultStepConfig m = StepConfig
+  { scModule  = m
+  , scEntries = []
+  , scOpMode  = False
   }
 
 -- | Mode for @:export@ when serializing host @let@ bindings.
@@ -240,12 +259,21 @@ initReplState isTty cfg =
 -- | Remove all temporary host directories allocated by @scope scratch@ and
 -- close any remaining background 'AuditSession' / 'SavedTermios' handles.
 cleanupReplState :: ReplState -> IO ()
-cleanupReplState st = do
+cleanupReplState = cleanupOwnedState Set.empty
+
+-- | Cleanup helper for nested debug sessions that preserves any scratch
+-- directories belonging to an enclosing REPL session.
+cleanupOwnedState :: Set FilePath -> ReplState -> IO ()
+cleanupOwnedState protectedScratch st = do
   forM_ (concatMap sfScratchDirs (rsScopes st)) $ \d ->
-    void (try @IOException (removeDirectoryRecursive d))
+    unless (Set.member d protectedScratch) $
+      void (try @IOException (removeDirectoryRecursive d))
   forM_ (rsJobs st) $ \j -> do
     maybe (pure ()) auditSessionClose (jeAudit j)
     maybe (pure ()) termiosFree (jeTermios j)
+
+allScratchDirs :: ReplState -> Set FilePath
+allScratchDirs st = Set.fromList (concatMap sfScratchDirs (rsScopes st))
 
 activeAuditSessions :: ReplState -> [AuditSession]
 activeAuditSessions st = [a | j <- rsJobs st, Just a <- [jeAudit j]]
@@ -382,14 +410,10 @@ extractSetupPrefix ops =
 -- ---------------------------------------------------------------------------
 -- Live SecState + scope prompt formatting
 
-summarizeScopeTags :: [ScopeFrame] -> [Text]
-summarizeScopeTags [] = []
-summarizeScopeTags frames@(top : _) =
-  let ops = concatMap sfOps (reverse frames)
-      sec = sfSecAfter top
-      hasPivot = any (\case OPivotRoot _ -> True; _ -> False) ops
+summarizeOpsTags :: SecState -> [CheckedOpen] -> Bool -> [Text]
+summarizeOpsTags sec ops hasScratch =
+  let hasPivot = any (\case OPivotRoot _ -> True; _ -> False) ops
       hasTmpfs = any (\case OMountTmpfs _ _ -> True; _ -> False) ops
-      hasScratch = any (not . null . sfScratchDirs) frames
       nsParts =
         ["mnt" | secHasMountNs sec]
           ++ ["net" | secHasNetNs sec]
@@ -403,6 +427,14 @@ summarizeScopeTags frames@(top : _) =
        ++ nsTag
        ++ ["tmpfs:ephemeral" | hasTmpfs && not hasPivot]
        ++ ["scratch" | hasScratch]
+
+summarizeScopeTags :: [ScopeFrame] -> [Text]
+summarizeScopeTags [] = []
+summarizeScopeTags frames@(top : _) =
+  let ops        = concatMap sfOps (reverse frames)
+      sec        = sfSecAfter top
+      hasScratch = any (not . null . sfScratchDirs) frames
+  in summarizeOpsTags sec ops hasScratch
 
 -- | Compute the effective working directory for prompt display by replaying
 -- @ns.pivot_root@ (which resets CWD to @/@) and transactional @fs.cd@ ops
@@ -448,17 +480,30 @@ formatPrompt st homeDir hostCwd =
 
 runRepl :: ReplConfig -> IO Int
 runRepl cfg =
-  bracket ttyInitShell (\_ -> ttyRestoreShell) $ \isTty -> do
-    stRef <- newIORef (initReplState isTty cfg)
-    hist0 <- if isTty then loadHistory else pure emptyHistory
-    bracket (pure stRef) (\r -> readIORef r >>= cleanupReplState) $ \_ -> do
-      homeDir <- either (const "") id <$> try @IOException getHomeDirectory
-      case rcBanner cfg of
-        Just b | isTty -> TIO.putStrLn b
-        _              -> pure ()
-      when (isTty && maybe True (const False) (rcBanner cfg)) $
+  bracket ttyInitShell (\_ -> ttyRestoreShell) $ \isTty ->
+    runReplFromState (initReplState isTty cfg) [] Set.empty (rcBanner cfg) True
+
+-- | Run an interactive REPL loop inside an already-initialized TTY/sigchld
+-- session (reused by both top-level 'runRepl' and nested @[d]ebug@ sub-shells
+-- launched from @:step@ so 'ttyRestoreShell' is never called prematurely).
+runReplFromState
+  :: ReplState
+  -> [AuditSession]
+  -> Set FilePath
+  -> Maybe Text
+  -> Bool
+  -> IO Int
+runReplFromState stInit outerBgAuds protectedScratch mBanner isTopLevel = do
+  stRef <- newIORef stInit
+  hist0 <- if rsIsTty stInit then loadHistory else pure emptyHistory
+  bracket (pure stRef) (\r -> readIORef r >>= cleanupOwnedState protectedScratch) $ \_ -> do
+    homeDir <- either (const "") id <$> try @IOException getHomeDirectory
+    case mBanner of
+      Just b | rsIsTty stInit || not isTopLevel -> TIO.putStrLn b
+      Nothing | rsIsTty stInit && isTopLevel ->
         TIO.putStrLn "kline interactive sandbox shell (:help for commands, :quit or Ctrl-D to exit)"
-      loop homeDir stRef hist0
+      _ -> pure ()
+    loop homeDir stRef hist0
   where
     loop :: FilePath -> IORef ReplState -> History -> IO Int
     loop homeDir stRef hist = do
@@ -499,7 +544,7 @@ runRepl cfg =
                     stCur <- readIORef stRef
                     completeAt (currentCheckEnv stCur) (snd <$> rsLoadedModule stCur) (map jeId (rsJobs stCur)) cwdPath buf cur
                 , lehHint = \buf -> computeLiveHint (currentCheckEnv st) priorTxt buf
-                , lehGetAuditSessions = activeAuditSessions <$> readIORef stRef
+                , lehGetAuditSessions = (\stCur -> activeAuditSessions stCur ++ outerBgAuds) <$> readIORef stRef
                 , lehOnSigChld = do
                     stCur <- readIORef stRef
                     (stNext, notices) <- reapJobs stCur
@@ -599,6 +644,8 @@ replEvalLine st rawInput =
          then handleLoad st (T.strip (T.drop 5 trimmed))
        else if ":run" `isCmdWord` trimmed
          then handleRunEntry st (T.strip (T.drop 4 trimmed))
+       else if ":step" `isCmdWord` trimmed
+         then handleStep st (T.strip (T.drop 5 trimmed))
        else if ":plan" `isCmdWord` trimmed
          then handlePlan st (T.strip (T.drop 5 trimmed))
        else if ":audit" `isCmdWord` trimmed
@@ -948,7 +995,7 @@ handleLoad st arg =
           TIO.hPutStrLn stderr (formatDiag d)
           pure (ReplContinue (setLastRc 100 st))
         Right cm -> do
-          let entryNames = Map.keys (cmEntries cm)
+          let entryNames = if null (cmEntryOrder cm) then Map.keys (cmEntries cm) else cmEntryOrder cm
               summary = if null entryNames
                 then "default script"
                 else "entries: " <> T.intercalate ", " entryNames
@@ -963,9 +1010,10 @@ printEntries st = case rsLoadedModule st of
   Nothing -> TIO.putStrLn "(no module loaded; use :load <file.kl>)"
   Just (fp, cm) -> do
     TIO.putStrLn ("module: " <> T.pack fp)
-    if Map.null (cmEntries cm)
+    let entryNames = if null (cmEntryOrder cm) then Map.keys (cmEntries cm) else cmEntryOrder cm
+    if null entryNames
       then TIO.putStrLn "  default"
-      else forM_ (Map.keys (cmEntries cm)) (\e -> TIO.putStrLn ("  " <> e))
+      else forM_ entryNames (\e -> TIO.putStrLn ("  " <> e))
 
 -- ---------------------------------------------------------------------------
 -- Job control: trailing &, reaping, jobs / fg / bg, and resumable :audit
@@ -1198,6 +1246,767 @@ handleRunEntry st arg = case rsLoadedModule st of
         pure (ReplContinue (setLastRc 100 st))
       Right cmd ->
         runJob st isBg False (":run " <> fromMaybe "default" mEntry) cmd
+
+-- ---------------------------------------------------------------------------
+-- Interactive audited entry & op-level continuation stepper (:step / kline step)
+
+-- | Resolve the ordered list of @(entryName, body)@ steps for a 'CheckedModule':
+--
+-- 1. If explicit entry names are requested, validate each via 'selectEntry'.
+-- 2. Else if @meta.steps@ is a non-empty list of strings matching at least one
+--    named entry, run matching entries in that workflow order.
+-- 3. Else if named @entry@ blocks exist, run them in source declaration order
+--    ('cmEntryOrder').
+-- 4. Else step the single top-level continuation as @default@.
+resolveModuleSteps :: CheckedModule -> [Text] -> Either Text [(Text, CheckedClosed)]
+resolveModuleSteps cm requested
+  | not (null requested) =
+      mapM (\nm -> (nm,) <$> selectEntry (Just nm) cm) requested
+  | Just metaSteps <- metaTextList "steps" (cmMeta cm)
+  , not (null metaSteps)
+  , let matched = [(nm, c) | nm <- metaSteps, Just c <- [Map.lookup nm (cmEntries cm)]]
+  , not (null matched) =
+      Right matched
+  | not (null (cmEntryOrder cm)) =
+      Right [(nm, c) | nm <- cmEntryOrder cm, Just c <- [Map.lookup nm (cmEntries cm)]]
+  | not (Map.null (cmEntries cm)) =
+      Right (Map.toAscList (cmEntries cm))
+  | otherwise =
+      Right [("default", fromMaybe (CheckedClosed [] (TExit 0)) (cmDefault cm))]
+
+-- | Standalone entrypoint for @kline step [--ops] <file.kl> [entries...]@.
+-- Initializes TTY ownership and @signalfd(SIGCHLD)@ once for the entire
+-- stepping session (including any nested @[d]ebug@ sub-shells).
+runStep :: StepConfig -> IO Int
+runStep cfg =
+  bracket ttyInitShell (\_ -> ttyRestoreShell) $ \isTty -> do
+    let st0 = initReplState isTty defaultReplConfig { rcInitialModule = Just (scModule cfg) }
+    stRef <- newIORef st0
+    bracket (pure stRef) (\r -> readIORef r >>= cleanupReplState) $ \_ -> do
+      let (_, cm) = scModule cfg
+      if scOpMode cfg
+        then do
+          let mEnt = case scEntries cfg of
+                []      -> Nothing
+                (e : _) -> Just e
+          case selectEntry mEnt cm of
+            Left err -> do
+              TIO.hPutStrLn stderr ("kline: " <> err)
+              pure 100
+            Right cmd -> do
+              let defLabel = case cmEntryOrder cm of
+                    (firstE : _) -> firstE
+                    []           -> "script"
+                  label = fromMaybe defLabel mEnt
+              (rc, _) <- stepClosedOps st0 [] label cmd
+              pure rc
+        else
+          case resolveModuleSteps cm (scEntries cfg) of
+            Left err -> do
+              TIO.hPutStrLn stderr ("kline: " <> err)
+              pure 100
+            Right steps ->
+              stepModuleEntries st0 [] steps
+
+handleStep :: ReplState -> Text -> IO ReplStepResult
+handleStep st0 rawArg = do
+  (st, notices) <- reapJobs st0
+  forM_ notices TIO.putStrLn
+  let trimmed = T.strip rawArg
+      (isOps, restRaw) = case T.stripPrefix "--ops" trimmed of
+        Just r | T.null r || isSpace (T.head r) -> (True, T.strip r)
+        _                                       -> (False, trimmed)
+  if isOps
+    then handleStepOps st restRaw
+    else handleStepEntries st (splitReplArgs restRaw)
+
+handleStepEntries :: ReplState -> [Text] -> IO ReplStepResult
+handleStepEntries st ws = case ws of
+  [] -> case rsLoadedModule st of
+    Nothing -> do
+      TIO.hPutStrLn stderr "kline: no module loaded (use :load <file.kl> or :step <file.kl>)"
+      pure (ReplContinue (setLastRc 1 st))
+    Just (_, cm) -> runStepsFor st cm []
+  (firstArg : restArgs) ->
+    case rsLoadedModule st of
+      Just (_, cm) | Map.member firstArg (cmEntries cm) ->
+        runStepsFor st cm ws
+      _ -> do
+        exists <- doesFileExist (T.unpack firstArg)
+        if exists
+          then do
+            let fp = T.unpack firstArg
+            eMod <- loadModuleFile fp
+            case eMod of
+              Left d -> do
+                TIO.hPutStrLn stderr (formatDiag d)
+                pure (ReplContinue (setLastRc 100 st))
+              Right cm ->
+                let stWithMod = st
+                      { rsLoadedModule = Just (fp, cm)
+                      , rsHostMeta     = Map.union (cmMeta cm) (rsHostMeta st)
+                      }
+                in runStepsFor stWithMod cm restArgs
+          else case rsLoadedModule st of
+            Just (_, cm) -> runStepsFor st cm ws
+            Nothing -> do
+              TIO.hPutStrLn stderr ("kline: no module loaded and file not found: " <> firstArg)
+              pure (ReplContinue (setLastRc 1 st))
+  where
+    runStepsFor stepSt cm reqs =
+      case resolveModuleSteps cm reqs of
+        Left err -> do
+          TIO.hPutStrLn stderr ("kline: " <> err)
+          pure (ReplContinue (setLastRc 100 st))
+        Right steps -> do
+          rc <- stepModuleEntries stepSt (activeAuditSessions st) steps
+          pure (ReplContinue (setLastRc rc st))
+
+handleStepOps :: ReplState -> Text -> IO ReplStepResult
+handleStepOps st restRaw
+  | T.null restRaw = case rsLoadedModule st of
+      Nothing -> do
+        TIO.hPutStrLn stderr "kline: usage: :step --ops [entry | file.kl [entry] | <cmd>]"
+        pure (ReplContinue (setLastRc 2 st))
+      Just (_, cm) ->
+        case selectEntry Nothing cm of
+          Left err -> do
+            TIO.hPutStrLn stderr ("kline: " <> err)
+            pure (ReplContinue (setLastRc 100 st))
+          Right cmd -> do
+            let label = case cmEntryOrder cm of (e : _) -> e; [] -> "script"
+            (rc, _) <- stepClosedOps st (activeAuditSessions st) label cmd
+            pure (ReplContinue (setLastRc rc st))
+  | otherwise = case splitReplArgs restRaw of
+      [one] -> case rsLoadedModule st of
+        Just (_, cm) | Map.member one (cmEntries cm) ->
+          case selectEntry (Just one) cm of
+            Left err -> do
+              TIO.hPutStrLn stderr ("kline: " <> err)
+              pure (ReplContinue (setLastRc 100 st))
+            Right cmd -> do
+              (rc, _) <- stepClosedOps st (activeAuditSessions st) one cmd
+              pure (ReplContinue (setLastRc rc st))
+        _ -> do
+          exists <- doesFileExist (T.unpack one)
+          if exists
+            then stepFileEntryOp (T.unpack one) Nothing
+            else stepInlineOrModuleErr one
+      [fpTxt, entTxt] -> do
+        exists <- doesFileExist (T.unpack fpTxt)
+        if exists
+          then stepFileEntryOp (T.unpack fpTxt) (Just entTxt)
+          else stepInlineOnly
+      _ -> stepInlineOnly
+  where
+    stepFileEntryOp fp mEnt = do
+      eMod <- loadModuleFile fp
+      case eMod of
+        Left d -> do
+          TIO.hPutStrLn stderr (formatDiag d)
+          pure (ReplContinue (setLastRc 100 st))
+        Right cm ->
+          case selectEntry mEnt cm of
+            Left err -> do
+              TIO.hPutStrLn stderr ("kline: " <> err)
+              pure (ReplContinue (setLastRc 100 st))
+            Right cmd -> do
+              let defLabel = case cmEntryOrder cm of (e : _) -> e; [] -> "script"
+                  label = fromMaybe defLabel mEnt
+                  stWithMod = st
+                    { rsLoadedModule = Just (fp, cm)
+                    , rsHostMeta     = Map.union (cmMeta cm) (rsHostMeta st)
+                    }
+              (rc, _) <- stepClosedOps stWithMod (activeAuditSessions st) label cmd
+              pure (ReplContinue (setLastRc rc st))
+
+    stepInlineOrModuleErr one =
+      case compileReplCmd st restRaw of
+        Right cmd -> do
+          (rc, _) <- stepClosedOps st (activeAuditSessions st) "inline" cmd
+          pure (ReplContinue (setLastRc rc st))
+        Left d -> case rsLoadedModule st of
+          Just (_, cm) -> case selectEntry (Just one) cm of
+            Left err -> do
+              TIO.hPutStrLn stderr ("kline: " <> err)
+              pure (ReplContinue (setLastRc 100 st))
+            Right _ -> do
+              TIO.hPutStrLn stderr (formatDiag d)
+              pure (ReplContinue (setLastRc 100 st))
+          Nothing -> do
+            TIO.hPutStrLn stderr (formatDiag d)
+            pure (ReplContinue (setLastRc 100 st))
+
+    stepInlineOnly =
+      case compileReplCmd st restRaw of
+        Left d -> do
+          TIO.hPutStrLn stderr (formatDiag d)
+          pure (ReplContinue (setLastRc 100 st))
+        Right cmd -> do
+          (rc, _) <- stepClosedOps st (activeAuditSessions st) "inline" cmd
+          pure (ReplContinue (setLastRc rc st))
+
+readStepChoice :: Bool -> IO [AuditSession] -> IO [Text] -> Text -> IO (Maybe Text)
+readStepChoice isTty getBgAuds onSigChld promptTxt
+  | isTty = do
+      let hooks = LineEditHooks
+            { lehComplete = \_ cur -> pure (CompletionResult cur [] False)
+            , lehHint = \_ -> HintNone
+            , lehGetAuditSessions = getBgAuds
+            , lehOnSigChld = onSigChld
+            }
+      outcome <- readLineRaw hooks emptyHistory promptTxt
+      case outcome of
+        LineEOF       -> pure Nothing
+        LineCancelled -> pure (Just "q")
+        LineEntered t -> pure (Just (T.toLower (T.strip t)))
+  | otherwise = do
+      TIO.putStr promptTxt
+      hFlush stdout
+      eof <- hIsEOF stdin
+      if eof
+        then TIO.putStrLn "" >> pure Nothing
+        else Just . T.toLower . T.strip <$> TIO.getLine
+
+runStepJobAudited
+  :: ReplState
+  -> [AuditSession]
+  -> Text
+  -> CheckedClosed
+  -> IO (Int, [AuditEvent])
+runStepJobAudited st extraBgAuds label cmd = do
+  let bgAuds = activeAuditSessions st ++ extraBgAuds
+  (jobPid, mAud) <- spawnPosixJob (rsIsTty st) True True bgAuds [] (composeForRun st cmd)
+  let finish aud mTerm rc = do
+        maybe (pure ()) termiosFree mTerm
+        evs <- case aud of
+          Nothing -> pure []
+          Just a -> do
+            es <- auditSessionReadEvents a
+            auditSessionClose a
+            pure es
+        pure (rc, evs)
+      waitLoop curWait curTerm = case curWait of
+        JobExited rc -> finish mAud curTerm rc
+        JobStopped sig -> do
+          TIO.putStrLn ("\n[step] '" <> label <> "' stopped (sig " <> T.pack (show sig) <> ")")
+          mAns <- readStepChoice (rsIsTty st) (pure bgAuds) (pure [])
+            "Stopped: [R]esume / [k]ill? "
+          case mAns of
+            Just "k" -> do
+              maybe (pure ()) termiosFree curTerm
+              void (try @IOException (signalProcessGroup sigTERM jobPid))
+              resumePosixJobBg jobPid
+              (w2, mT2) <- waitPosixJob (rsIsTty st) jobPid mAud bgAuds
+              let rc = case w2 of JobExited c -> c; JobStopped s -> 128 + s
+              finish mAud mT2 rc
+            _ -> do
+              (w2, mT2) <- resumePosixJobFg (rsIsTty st) jobPid curTerm mAud bgAuds
+              maybe (pure ()) termiosFree curTerm
+              waitLoop w2 mT2
+  (w0, mT0) <- waitPosixJob (rsIsTty st) jobPid mAud bgAuds
+  waitLoop w0 mT0
+
+launchNestedDebug
+  :: ReplState
+  -> [AuditSession]
+  -> Set FilePath
+  -> Text
+  -> IO ()
+launchNestedDebug debugSt extraBgAuds protectedScratch bannerTxt =
+  void (runReplFromState debugSt { rsJobs = [] } extraBgAuds protectedScratch (Just bannerTxt) False)
+
+stepModuleEntries
+  :: ReplState
+  -> [AuditSession]
+  -> [(Text, CheckedClosed)]
+  -> IO Int
+stepModuleEntries st extraBgAuds steps =
+  go (zip [1 :: Int ..] steps)
+  where
+    total = length steps
+    bgAuds = activeAuditSessions st ++ extraBgAuds
+    protectedScratch = allScratchDirs st
+
+    go [] = pure 0
+    go ((idx, (entryName, cmd@(CheckedClosed ops _))) : rest) = do
+      let effectiveOps = allScopeOps st ++ ops
+          secAfter = secStateAfterOpens (currentSecState st) ops
+          tags = summarizeOpsTags secAfter effectiveOps (not (Set.null protectedScratch))
+          tagBadge = if null tags then "" else "  [" <> T.intercalate "+" tags <> "]"
+          hdr = "==> [" <> T.pack (show idx) <> "/" <> T.pack (show total) <> "] "
+                  <> entryName <> tagBadge
+                  <> " (" <> T.pack (show (length ops)) <> " op(s))"
+      TIO.putStrLn hdr
+      promptStep idx entryName cmd ops rest
+
+    promptStep idx entryName cmd ops rest = do
+      mAns <- readStepChoice (rsIsTty st) (pure bgAuds) (pure [])
+        ("Step [" <> entryName <> "]: [R]un / [v]iew / [d]ebug / [o]ps / [s]kip / [q]uit? ")
+      case mAns of
+        Nothing -> pure 0
+        Just a
+          | a == "" || a == "r" || a == "run" ->
+              execEntry idx entryName cmd ops rest
+          | a == "v" || a == "view" -> do
+              TIO.putStr (renderPlan (composeForRun st cmd))
+              promptStep idx entryName cmd ops rest
+          | a == "d" || a == "debug" -> do
+              launchEntryDebug entryName ops
+              promptStep idx entryName cmd ops rest
+          | a == "o" || a == "ops" -> do
+              (rc, completed) <- stepClosedOps st extraBgAuds entryName cmd
+              if completed && rc == 0
+                then do
+                  TIO.putStrLn ("==> [" <> T.pack (show idx) <> "/" <> T.pack (show total) <> "] " <> entryName <> ": ok (exit 0, via op-stepper)")
+                  go rest
+                else promptStep idx entryName cmd ops rest
+          | a == "s" || a == "skip" -> do
+              TIO.putStrLn ("==> [" <> T.pack (show idx) <> "/" <> T.pack (show total) <> "] " <> entryName <> ": skipped")
+              go rest
+          | a == "q" || a == "quit" ->
+              pure 0
+          | otherwise -> do
+              TIO.putStrLn "Choose: [R]un, [v]iew, [d]ebug, [o]ps, [s]kip, or [q]uit"
+              promptStep idx entryName cmd ops rest
+
+    execEntry idx entryName cmd ops rest = do
+      (rc, evs) <- runStepJobAudited st extraBgAuds entryName cmd
+      if rc == 0
+        then do
+          unless (null evs) $ forM_ (formatAuditSummary 0 evs) TIO.putStrLn
+          TIO.putStrLn ("==> [" <> T.pack (show idx) <> "/" <> T.pack (show total) <> "] " <> entryName <> ": ok (exit 0)")
+          go rest
+        else do
+          TIO.putStrLn ("==> [" <> T.pack (show idx) <> "/" <> T.pack (show total) <> "] " <> entryName <> ": FAILED (exit " <> T.pack (show rc) <> ")")
+          forM_ (formatAuditSummary rc evs) TIO.putStrLn
+          failLoop idx entryName cmd ops rest rc
+
+    failLoop idx entryName cmd ops rest failRc = do
+      mAns <- readStepChoice (rsIsTty st) (pure bgAuds) (pure [])
+        ("Failed [" <> entryName <> "] (exit " <> T.pack (show failRc) <> "): [r]etry / [d]ebug / [o]ps / [v]iew / [s]kip / [q]uit? ")
+      case mAns of
+        Nothing -> pure failRc
+        Just a
+          | a == "r" || a == "retry" ->
+              execEntry idx entryName cmd ops rest
+          | a == "d" || a == "debug" -> do
+              launchEntryDebug entryName ops
+              failLoop idx entryName cmd ops rest failRc
+          | a == "o" || a == "ops" -> do
+              (rc, completed) <- stepClosedOps st extraBgAuds entryName cmd
+              if completed && rc == 0
+                then do
+                  TIO.putStrLn ("==> [" <> T.pack (show idx) <> "/" <> T.pack (show total) <> "] " <> entryName <> ": ok (exit 0, via op-stepper)")
+                  go rest
+                else failLoop idx entryName cmd ops rest failRc
+          | a == "v" || a == "view" -> do
+              TIO.putStr (renderPlan (composeForRun st cmd))
+              failLoop idx entryName cmd ops rest failRc
+          | a == "s" || a == "skip" -> do
+              TIO.putStrLn ("==> [" <> T.pack (show idx) <> "/" <> T.pack (show total) <> "] " <> entryName <> ": skipped")
+              go rest
+          | a == "q" || a == "quit" ->
+              pure failRc
+          | otherwise -> do
+              TIO.putStrLn "Choose: [r]etry, [d]ebug, [o]ps, [v]iew, [s]kip, or [q]uit"
+              failLoop idx entryName cmd ops rest failRc
+
+    launchEntryDebug entryName ops = do
+      let (setupOps, stripped) = extractSetupPrefix ops
+          debugSt = if null setupOps
+            then st
+            else
+              let fr = mkScopeFrameFromOps entryName setupOps (currentCheckEnv st) []
+              in st { rsScopes = fr : rsScopes st, rsNextScopeNum = rsNextScopeNum st + 1 }
+      when (stripped > 0) $
+        TIO.putStrLn ("note: extracted " <> T.pack (show (length setupOps))
+          <> " setup op(s); use [o]ps to step through imperative ops one-by-one")
+      launchNestedDebug debugSt bgAuds protectedScratch
+        ("kline debug shell [entry: " <> entryName <> "] (:quit or Ctrl-D to return to stepper)")
+
+-- | Op-level continuation debugger: walks a 'CheckedClosed' one 'CheckedOpen'
+-- at a time, advancing the live stepping 'ScopeFrame' & 'SecState', freezing
+-- host-level @let@ bindings, deferring @defer@ cleanups in LIFO order until
+-- exit, and supporting @[d]ebug@ / @[c]ontinue@ at any continuation boundary.
+stepClosedOps
+  :: ReplState
+  -> [AuditSession]
+  -> Text
+  -> CheckedClosed
+  -> IO (Int, Bool)
+stepClosedOps st0 extraBgAuds label (CheckedClosed opens0 term0) = do
+  pendingDefersRef <- newIORef ([] :: [(ReplState, CheckedClosed)])
+  let total = length opens0 + 1
+      bgAuds = activeAuditSessions st0 ++ extraBgAuds
+      protectedScratch = allScratchDirs st0
+      initSt = st0 { rsJobs = [] }
+
+      runPendingDefers = do
+        defers <- readIORef pendingDefersRef
+        forM_ defers $ \(snapSt, cleanup) -> do
+          TIO.putStrLn "[step] running deferred cleanup..."
+          (rc, evs) <- runStepJobAudited snapSt bgAuds "defer" cleanup
+          when (rc /= 0 || not (null evs)) $
+            forM_ (formatAuditSummary rc evs) TIO.putStrLn
+
+      secBadge curSt =
+        let tags = summarizeScopeTags (rsScopes curSt)
+        in if null tags then "" else "  [" <> T.intercalate "+" tags <> "]"
+
+      appendStepOp hasOwn curSt op
+        | hasOwn, (top : below) <- rsScopes curSt =
+            let env' = envAfterOpens (sfCheckEnv top) [op]
+                top' = top
+                  { sfOps      = sfOps top ++ [op]
+                  , sfSecAfter = ceSec env'
+                  , sfCheckEnv = env'
+                  }
+            in (True, curSt { rsScopes = top' : below })
+        | otherwise =
+            let fr = mkScopeFrameFromOps ("step:" <> label) [op] (currentCheckEnv curSt) []
+            in (True, curSt { rsScopes = fr : rsScopes curSt, rsNextScopeNum = rsNextScopeNum curSt + 1 })
+
+      bindStepFrozenScalar hasOwn curSt name val
+        | null (rsScopes curSt) =
+            (hasOwn, bindHostVar name (ReplScalar (CRhsVal (CValLit val)) val) curSt)
+        | otherwise =
+            appendStepOp hasOwn curSt (OLetScalar name (CRhsVal (CValLit val)))
+
+      bindStepFrozenList hasOwn curSt name vals
+        | null (rsScopes curSt) =
+            (hasOwn, bindHostVar name (ReplList (CRhsList (CListLit (map CValLit vals))) vals) curSt)
+        | otherwise =
+            appendStepOp hasOwn curSt (OLetList name (CRhsList (CListLit (map CValLit vals))))
+
+      hasEphemeralTmpfs curSt =
+        any (\case OMountTmpfs _ _ -> True; _ -> False) (allScopeOps curSt)
+
+      warnTmpfsIfNeeded curSt =
+        when (hasEphemeralTmpfs curSt) $
+          TIO.putStrLn "note: ns.tmpfs mounts are fresh per stepped child; use [c]ontinue to run remaining ops in one process"
+
+      runRemainder curSt remOpens = do
+        (rc, evs) <- runStepJobAudited curSt bgAuds label (CheckedClosed remOpens term0)
+        if rc == 0
+          then do
+            unless (null evs) $ forM_ (formatAuditSummary 0 evs) TIO.putStrLn
+            TIO.putStrLn ("  -> completed (exit 0)")
+            pure (0, True)
+          else do
+            TIO.putStrLn ("  -> FAILED (exit " <> T.pack (show rc) <> ")")
+            forM_ (formatAuditSummary rc evs) TIO.putStrLn
+            remFailLoop curSt remOpens rc
+
+      remFailLoop curSt remOpens failRc = do
+        mAns <- readStepChoice (rsIsTty curSt) (pure bgAuds) (pure [])
+          ("Failed (exit " <> T.pack (show failRc) <> "): [r]etry / [d]ebug / [v]iew / [q]uit? ")
+        case mAns of
+          Nothing -> pure (failRc, False)
+          Just a
+            | a == "r" || a == "retry" -> runRemainder curSt remOpens
+            | a == "d" || a == "debug" -> do
+                launchNestedDebug curSt bgAuds protectedScratch
+                  ("kline debug shell [step:" <> label <> "] (:quit or Ctrl-D to return to op-stepper)")
+                remFailLoop curSt remOpens failRc
+            | a == "v" || a == "view" -> do
+                TIO.putStr (renderPlan (composeForRun curSt (CheckedClosed remOpens term0)))
+                remFailLoop curSt remOpens failRc
+            | a == "q" || a == "quit" -> pure (failRc, False)
+            | otherwise -> do
+                TIO.putStrLn "Choose: [r]etry, [d]ebug, [v]iew, or [q]uit"
+                remFailLoop curSt remOpens failRc
+
+      goOps :: Int -> Bool -> ReplState -> [CheckedOpen] -> IO (Int, Bool)
+      goOps idx _hasOwn curSt [] = goTerm idx curSt
+      goOps idx hasOwn curSt (op : rest) = do
+        let preview = renderStepOp curSt op
+        TIO.putStrLn ("[" <> T.pack (show idx) <> "/" <> T.pack (show total) <> "] " <> preview <> secBadge curSt)
+        promptOp idx hasOwn curSt op rest
+
+      promptOp idx hasOwn curSt op rest = do
+        mAns <- readStepChoice (rsIsTty curSt) (pure bgAuds) (pure [])
+          ("Op [" <> T.pack (show idx) <> "/" <> T.pack (show total) <> "]: [S]tep / [c]ontinue / [d]ebug / [v]iew / [k]ip / [q]uit? ")
+        case mAns of
+          Nothing -> pure (0, False)
+          Just a
+            | a == "" || a == "s" || a == "step" || a == "r" || a == "run" ->
+                execOneOp idx hasOwn curSt op rest
+            | a == "c" || a == "continue" ->
+                runRemainder curSt (op : rest)
+            | a == "d" || a == "debug" -> do
+                launchNestedDebug curSt bgAuds protectedScratch
+                  ("kline debug shell [step:" <> label <> " before op " <> T.pack (show idx) <> "/" <> T.pack (show total) <> "] (:quit or Ctrl-D to return)")
+                promptOp idx hasOwn curSt op rest
+            | a == "v" || a == "view" -> do
+                TIO.putStr (renderPlan (composeForRun curSt (CheckedClosed (op : rest) term0)))
+                promptOp idx hasOwn curSt op rest
+            | a == "k" || a == "kip" || a == "skip" -> do
+                case op of
+                  ONoNewPrivs ->
+                    TIO.putStrLn "note: skipping 'sec.no_new_privs' may cause downstream landlock/seccomp ops to fail"
+                  OUnshare _ _ ->
+                    TIO.putStrLn "note: skipping 'ns.unshare' may cause downstream mount/pivot_root ops to fail"
+                  _ -> pure ()
+                TIO.putStrLn ("  -> skipped op " <> T.pack (show idx))
+                goOps (idx + 1) hasOwn curSt rest
+            | a == "q" || a == "quit" ->
+                pure (0, False)
+            | otherwise -> do
+                TIO.putStrLn "Choose: [S]tep, [c]ontinue, [d]ebug, [v]iew, [k]ip, or [q]uit"
+                promptOp idx hasOwn curSt op rest
+
+      opFailLoop idx hasOwn curSt op rest failRc = do
+        mAns <- readStepChoice (rsIsTty curSt) (pure bgAuds) (pure [])
+          ("Op [" <> T.pack (show idx) <> "] failed (exit " <> T.pack (show failRc) <> "): [r]etry / [d]ebug / [k]ip / [q]uit? ")
+        case mAns of
+          Nothing -> pure (failRc, False)
+          Just a
+            | a == "r" || a == "retry" ->
+                execOneOp idx hasOwn curSt op rest
+            | a == "d" || a == "debug" -> do
+                launchNestedDebug curSt bgAuds protectedScratch
+                  ("kline debug shell [step:" <> label <> " at op " <> T.pack (show idx) <> "] (:quit or Ctrl-D to return)")
+                opFailLoop idx hasOwn curSt op rest failRc
+            | a == "k" || a == "kip" || a == "skip" ->
+                goOps (idx + 1) hasOwn curSt rest
+            | a == "q" || a == "quit" ->
+                pure (failRc, False)
+            | otherwise -> do
+                TIO.putStrLn "Choose: [r]etry, [d]ebug, [k]ip, or [q]uit"
+                opFailLoop idx hasOwn curSt op rest failRc
+
+      execOneOp idx hasOwn curSt op rest = case op of
+        ODefer cleanup -> do
+          modifyIORef' pendingDefersRef ((curSt, cleanup) :)
+          TIO.putStrLn "  -> registered defer cleanup (will run on op-stepper exit)"
+          goOps (idx + 1) hasOwn curSt rest
+
+        OLetScalar name rhs
+          | null (allScopeOps curSt) && not (isReadStdinRhs rhs && rsIsTty curSt) -> do
+              eVal <- evalPosixVal (lowerScalarRhs (hostLowerEnv curSt) rhs)
+              case eVal of
+                Right v -> do
+                  let (own', st') = bindStepFrozenScalar hasOwn curSt name v
+                  TIO.putStrLn ("  -> bound $" <> name <> " = " <> T.pack (show v))
+                  goOps (idx + 1) own' st' rest
+                Left rc -> do
+                  TIO.putStrLn ("  -> binding $" <> name <> " failed (exit " <> T.pack (show rc) <> ")")
+                  opFailLoop idx hasOwn curSt op rest rc
+          | otherwise -> do
+              let (own', st') = appendStepOp hasOwn curSt op
+              TIO.putStrLn ("  -> added binding $" <> name <> " to stepping prefix")
+              goOps (idx + 1) own' st' rest
+
+        OLetList name rhs
+          | null (allScopeOps curSt) -> do
+              eVals <- evalPosixList (lowerListRhs (hostLowerEnv curSt) rhs)
+              case eVals of
+                Right vs -> do
+                  let (own', st') = bindStepFrozenList hasOwn curSt name vs
+                  TIO.putStrLn ("  -> bound @" <> name <> " = [" <> T.intercalate ", " (map (T.pack . show) vs) <> "]")
+                  goOps (idx + 1) own' st' rest
+                Left rc -> do
+                  TIO.putStrLn ("  -> list binding @" <> name <> " failed (exit " <> T.pack (show rc) <> ")")
+                  opFailLoop idx hasOwn curSt op rest rc
+          | otherwise -> do
+              let (own', st') = appendStepOp hasOwn curSt op
+              TIO.putStrLn ("  -> added list binding @" <> name <> " to stepping prefix")
+              goOps (idx + 1) own' st' rest
+
+        OGuard neg sub -> do
+          warnTmpfsIfNeeded curSt
+          (rc, evs) <- runStepJobAudited curSt bgAuds label sub
+          let ok = if neg then rc /= 0 else rc == 0
+          if ok
+            then do
+              unless (null evs) $ forM_ (formatAuditSummary rc evs) TIO.putStrLn
+              TIO.putStrLn ("  -> guard ok (exit " <> T.pack (show rc) <> ")")
+              goOps (idx + 1) hasOwn curSt rest
+            else do
+              TIO.putStrLn ("  -> guard FAILED (exit " <> T.pack (show rc) <> ")")
+              forM_ (formatAuditSummary rc evs) TIO.putStrLn
+              opFailLoop idx hasOwn curSt op rest (if rc == 0 then 1 else rc)
+
+        OTry mname sub -> do
+          warnTmpfsIfNeeded curSt
+          (rc, evs) <- runStepJobAudited curSt bgAuds label sub
+          unless (null evs) $ forM_ (formatAuditSummary rc evs) TIO.putStrLn
+          let (own', st') = case mname of
+                Nothing -> (hasOwn, curSt)
+                Just n  -> bindStepFrozenScalar hasOwn curSt n (T.pack (show rc))
+              bNote = maybe "" (\n -> ", bound $" <> n <> "=" <> T.pack (show rc)) mname
+          TIO.putStrLn ("  -> try exit=" <> T.pack (show rc) <> bNote)
+          goOps (idx + 1) own' st' rest
+
+        OBranch mname cond thn els -> do
+          warnTmpfsIfNeeded curSt
+          (rc, evs) <- runStepJobAudited curSt bgAuds label (CheckedClosed [] (TBranchTail cond thn els))
+          unless (null evs) $ forM_ (formatAuditSummary rc evs) TIO.putStrLn
+          let (own', st') = case mname of
+                Nothing -> (hasOwn, curSt)
+                Just n  -> bindStepFrozenScalar hasOwn curSt n (T.pack (show rc))
+          TIO.putStrLn ("  -> if exit=" <> T.pack (show rc))
+          goOps (idx + 1) own' st' rest
+
+        OMatch mname scrut arms def -> do
+          warnTmpfsIfNeeded curSt
+          (rc, evs) <- runStepJobAudited curSt bgAuds label (CheckedClosed [] (TMatchTail scrut arms def))
+          unless (null evs) $ forM_ (formatAuditSummary rc evs) TIO.putStrLn
+          let (own', st') = case mname of
+                Nothing -> (hasOwn, curSt)
+                Just n  -> bindStepFrozenScalar hasOwn curSt n (T.pack (show rc))
+          TIO.putStrLn ("  -> match exit=" <> T.pack (show rc))
+          goOps (idx + 1) own' st' rest
+
+        OTimeout ms sig sub -> do
+          warnTmpfsIfNeeded curSt
+          (rc, evs) <- runStepJobAudited curSt bgAuds label (CheckedClosed [] (TTimeout ms sig sub))
+          if rc == 0
+            then do
+              unless (null evs) $ forM_ (formatAuditSummary rc evs) TIO.putStrLn
+              TIO.putStrLn "  -> timeout block ok (exit 0)"
+              goOps (idx + 1) hasOwn curSt rest
+            else do
+              TIO.putStrLn ("  -> timeout block FAILED (exit " <> T.pack (show rc) <> ")")
+              forM_ (formatAuditSummary rc evs) TIO.putStrLn
+              opFailLoop idx hasOwn curSt op rest rc
+
+        OTryExec sub -> do
+          (rc, evs) <- runStepJobAudited curSt bgAuds label sub
+          unless (null evs) $ forM_ (formatAuditSummary rc evs) TIO.putStrLn
+          if rc == 0
+            then do
+              TIO.putStrLn "  -> try_exec succeeded (exit 0)"
+              pure (0, True)
+            else do
+              TIO.putStrLn ("  -> try_exec exited " <> T.pack (show rc) <> ", continuing to fallback")
+              goOps (idx + 1) hasOwn curSt rest
+
+        OPipe {} -> attachGraphOp idx hasOwn curSt op rest
+        OSpawn {} -> attachGraphOp idx hasOwn curSt op rest
+        OWait {} -> attachGraphOp idx hasOwn curSt op rest
+        OEach {} -> attachGraphOp idx hasOwn curSt op rest
+        OEachLine {} -> attachGraphOp idx hasOwn curSt op rest
+
+        _ -> do
+          let oldTags = summarizeScopeTags (rsScopes curSt)
+              (own', st') = appendStepOp hasOwn curSt op
+              newTags = summarizeScopeTags (rsScopes st')
+          when (newTags /= oldTags && not (null newTags)) $
+            TIO.putStrLn ("  -> sec: [" <> T.intercalate "+" newTags <> "]")
+          goOps (idx + 1) own' st' rest
+
+      attachGraphOp idx hasOwn curSt op rest = do
+        let (own', st') = appendStepOp hasOwn curSt op
+        TIO.putStrLn "  -> attached to stepping prefix (runs together with remainder on [c]ontinue or terminal)"
+        goOps (idx + 1) own' st' rest
+
+      goTerm idx curSt = do
+        let preview = renderStepTerm curSt term0
+        TIO.putStrLn ("[" <> T.pack (show idx) <> "/" <> T.pack (show total) <> "] " <> preview <> secBadge curSt)
+        promptTerm idx curSt
+
+      promptTerm idx curSt = do
+        mAns <- readStepChoice (rsIsTty curSt) (pure bgAuds) (pure [])
+          ("Term [" <> T.pack (show idx) <> "/" <> T.pack (show total) <> "]: [S]tep / [d]ebug / [v]iew / [k]ip / [q]uit? ")
+        case mAns of
+          Nothing -> pure (0, False)
+          Just a
+            | a == "" || a == "s" || a == "step" || a == "r" || a == "run" || a == "c" || a == "continue" ->
+                execTerm idx curSt
+            | a == "d" || a == "debug" -> do
+                launchNestedDebug curSt bgAuds protectedScratch
+                  ("kline debug shell [step:" <> label <> " before terminal] (:quit or Ctrl-D to return)")
+                promptTerm idx curSt
+            | a == "v" || a == "view" -> do
+                TIO.putStr (renderPlan (composeForRun curSt (CheckedClosed [] term0)))
+                promptTerm idx curSt
+            | a == "k" || a == "kip" || a == "skip" -> do
+                TIO.putStrLn "  -> skipped terminal action"
+                pure (0, True)
+            | a == "q" || a == "quit" ->
+                pure (0, False)
+            | otherwise -> do
+                TIO.putStrLn "Choose: [S]tep, [d]ebug, [v]iew, [k]ip, or [q]uit"
+                promptTerm idx curSt
+
+      execTerm idx curSt = do
+        (rc, evs) <- runStepJobAudited curSt bgAuds label (CheckedClosed [] term0)
+        if rc == 0
+          then do
+            unless (null evs) $ forM_ (formatAuditSummary 0 evs) TIO.putStrLn
+            TIO.putStrLn "  -> terminal ok (exit 0)"
+            pure (0, True)
+          else do
+            TIO.putStrLn ("  -> terminal FAILED (exit " <> T.pack (show rc) <> ")")
+            forM_ (formatAuditSummary rc evs) TIO.putStrLn
+            termFailLoop idx curSt rc
+
+      termFailLoop idx curSt failRc = do
+        mAns <- readStepChoice (rsIsTty curSt) (pure bgAuds) (pure [])
+          ("Term failed (exit " <> T.pack (show failRc) <> "): [r]etry / [d]ebug / [k]ip / [q]uit? ")
+        case mAns of
+          Nothing -> pure (failRc, False)
+          Just a
+            | a == "r" || a == "retry" -> execTerm idx curSt
+            | a == "d" || a == "debug" -> do
+                launchNestedDebug curSt bgAuds protectedScratch
+                  ("kline debug shell [step:" <> label <> " at terminal] (:quit or Ctrl-D to return)")
+                termFailLoop idx curSt failRc
+            | a == "k" || a == "kip" || a == "skip" -> pure (0, True)
+            | a == "q" || a == "quit" -> pure (failRc, False)
+            | otherwise -> do
+                TIO.putStrLn "Choose: [r]etry, [d]ebug, [k]ip, or [q]uit"
+                termFailLoop idx curSt failRc
+
+  goOps 1 False initSt opens0 `finally` runPendingDefers
+  where
+    isReadStdinRhs (CRhsReadStdin _) = True
+    isReadStdinRhs _                 = False
+
+renderStepOp :: ReplState -> CheckedOpen -> Text
+renderStepOp st = \case
+  OLetScalar name (CRhsVal cv) ->
+    "let { " <> name <> " = " <> renderValInState st cv <> " }"
+  OLetList name (CRhsList cl) ->
+    "let { " <> name <> " = " <> renderListInState st cl <> " }"
+  op ->
+    let baseLs = dropSentinel (T.lines (renderPlan (composeForRun st (CheckedClosed [] (TExit 0)))))
+        fullLs = dropSentinel (T.lines (renderPlan (lowerWithPrefix (hostLowerEnv st) (allScopeOps st ++ [op]) (CheckedClosed [] (TExit 0)))))
+        opLs   = drop (length baseLs) fullLs
+    in summarizePlanLines opLs
+
+renderStepTerm :: ReplState -> CheckedTerm -> Text
+renderStepTerm st term =
+  let baseLs = dropSentinel (T.lines (renderPlan (composeForRun st (CheckedClosed [] (TExit 0)))))
+      fullLs = T.lines (renderPlan (composeForRun st (CheckedClosed [] term)))
+      termLs = drop (length baseLs) fullLs
+  in summarizePlanLines termLs
+
+renderValInState :: ReplState -> CheckedVal -> Text
+renderValInState st cv =
+  let ls = T.lines (renderPlan (composeForRun st (CheckedClosed [] (TExec (CValLit "__v") [CArgVal cv]))))
+  in case reverse ls of
+       (lastL : _) -> fromMaybe lastL (T.stripPrefix "exec __v " lastL)
+       []          -> "\"\""
+
+renderListInState :: ReplState -> CheckedList -> Text
+renderListInState st cl =
+  let ls = T.lines (renderPlan (composeForRun st (CheckedClosed [] (TExec (CValLit "__l") [CArgSplice cl]))))
+  in case reverse ls of
+       (lastL : _) -> fromMaybe lastL (T.stripPrefix "exec __l " lastL)
+       []          -> "[]"
+
+dropSentinel :: [Text] -> [Text]
+dropSentinel ls = case reverse ls of
+  ("exit 0" : revInit) -> reverse revInit
+  _                    -> ls
+
+summarizePlanLines :: [Text] -> Text
+summarizePlanLines []         = "(noop)"
+summarizePlanLines [single]   = single
+summarizePlanLines (l : rest) = l <> "  (+" <> T.pack (show (length rest)) <> " line(s))"
 
 handlePlan :: ReplState -> Text -> IO ReplStepResult
 handlePlan st arg
@@ -1553,6 +2362,7 @@ printReplHelp = mapM_ TIO.putStrLn
   , "    :load <file.kl>                    Load a .kl module/recipe (meta + entries)"
   , "    :entries                           List named entries in the loaded module"
   , "    :run [entry] [&]                   Run a loaded module entry under active scopes"
+  , "    :step [--ops] [file|entries...]    Interactive audited entry or op-level continuation debugger"
   , "    :plan [cmd]                        Render exact composed Plan without executing"
   , "    :audit <cmd> [&]                   Run under seccomp_unotify and report kernel denials"
   , "    :export [--snapshot|--replay] [f]  Emit self-contained round-trippable .kl script"

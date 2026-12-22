@@ -5,6 +5,7 @@
 -- @
 --   kline                                      # interactive sandbox REPL (when stdin is a TTY)
 --   kline repl [options]                       # interactive sandbox & supervision shell
+--   kline step [--ops] <script.kl> [entries..] # interactive audited entry / op-level debugger
 --   kline <script.kl> [args...]                # direct execution (shebang-friendly)
 --   kline run [--entry=<name>] <script.kl> ... # run via Posix fusing backend
 --   kline -c '<script>' [args...]              # run inline script
@@ -40,13 +41,22 @@ import Kline.Frontend.Meta (Meta, renderMetaJson, renderMetaKV)
 import Kline.Frontend.Parser (parseScript)
 import Kline.Frontend.Span (Diag, Located (..), formatDiag)
 import Kline.Hooks (loadModuleFile, loadPrefixFile, loadScriptFile)
-import Kline.Repl (ReplConfig (..), defaultReplConfig, extractSetupPrefix, runRepl)
+import Kline.Repl
+  ( ReplConfig (..)
+  , StepConfig (..)
+  , defaultReplConfig
+  , defaultStepConfig
+  , extractSetupPrefix
+  , runRepl
+  , runStep
+  )
 
 usage :: String
 usage = unlines
   [ "Usage:"
   , "  kline                                             Interactive sandbox REPL (when stdin is a TTY)"
   , "  kline repl [--load=<f>] [--scope-entry=<f>:<e>]   Start interactive sandbox & supervision REPL"
+  , "  kline step [--ops] [--entry=<e>] <f> [entries..]  Interactive audited entry / op-level debugger"
   , "  kline <script.kl> [args...]                       Run a .kl script (shebang-compatible)"
   , "  kline run [--entry=<name>] <script.kl> [args...]  Run a .kl script or recipe entry"
   , "  kline -c <script> [args...]                       Run an inline .kl script"
@@ -150,6 +160,25 @@ parseReplFlags = go defaultReplConfig
             , rcInitialScope  = Just (nm, setupOps)
             }
 
+parseStepFlags :: [String] -> Either String (Bool, Maybe Text, [String])
+parseStepFlags = go False Nothing
+  where
+    go _ mEnt ("--ops" : rest) = go True mEnt rest
+    go isOps _ ("--entry" : name : rest) = go isOps (Just (T.pack name)) rest
+    go _ _ ["--entry"] = Left "--entry requires a name"
+    go isOps mEnt (arg : rest)
+      | Just name <- stripPrefix "--entry=" arg =
+          if null name
+            then Left "--entry= requires a non-empty name"
+            else go isOps (Just (T.pack name)) rest
+      | "--" `isPrefix` arg = Left ("unknown step option: " <> arg)
+      | otherwise = Right (isOps, mEnt, arg : rest)
+    go isOps mEnt [] = Right (isOps, mEnt, [])
+
+    isPrefix [] _ = True
+    isPrefix _ [] = False
+    isPrefix (x : xs) (y : ys) = x == y && isPrefix xs ys
+
 stripLeadingDashDash :: [String] -> [String]
 stripLeadingDashDash ("--" : rest) = rest
 stripLeadingDashDash xs            = xs
@@ -175,6 +204,22 @@ main = do
     ("repl" : rest) -> do
       cfg <- parseReplFlags rest
       runRepl cfg >>= exitInt
+
+    ("step" : rest) ->
+      case parseStepFlags rest of
+        Left err -> dieMsg (T.pack err)
+        Right (isOps, mEntry, path : entryArgs) -> do
+          cm <- compileModule path
+          let requested = maybe [] (: []) mEntry ++ map T.pack entryArgs
+              cfg = (defaultStepConfig (path, cm))
+                { scEntries = requested
+                , scOpMode  = isOps
+                }
+          runStep cfg >>= exitInt
+        Right (_, _, []) -> do
+          hPutStrLn stderr "kline: step requires a script path"
+          hPutStrLn stderr usage
+          exitWith (ExitFailure 100)
 
     ("-c" : src : rest) -> do
       checked <- compileSource "<cmdline>" (T.pack src)
@@ -204,9 +249,11 @@ main = do
 
     ("entries" : path : _) -> do
       m <- compileModule path
-      if Map.null (cmEntries m)
-        then putStrLn "default"
-        else mapM_ (TIO.putStrLn . fst) (Map.toAscList (cmEntries m))
+      if null (cmEntryOrder m)
+        then if Map.null (cmEntries m)
+               then putStrLn "default"
+               else mapM_ (TIO.putStrLn . fst) (Map.toAscList (cmEntries m))
+        else mapM_ TIO.putStrLn (cmEntryOrder m)
 
     ("plan" : rest) ->
       case parseEntryFlag rest of

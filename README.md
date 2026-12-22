@@ -54,7 +54,7 @@ fd.close 5..
   - `Kline.Backend.Plan` — canonical, round-trippable `.kl` continuation visualizer.
 - **Interactive sandbox & supervision REPL (`Kline.Repl`):**
   - Transactional `Prefix` scope stack (`scope push`, `scope pop`, `scope scratch`, `scope load`, `scope from-entry`), where `cd`/`env.set`/`umask`/`let` append to the top frame (surviving `env.clear` and working inside `ns.pivot_root`) and revert cleanly on `scope pop`.
-  - Live `SecState` in the prompt (`kline[sandbox|nnp+ll+net:none+sc]:~/proj>`), foreground TTY process-group handoff, statement-level `|` pipelines, built-in `:load`, `:plan`, `:audit` (`seccomp_unotify`), and lossless `:export [--snapshot|--replay]`.
+  - Live `SecState` in the prompt (`kline[sandbox|nnp+ll+net:none+sc]:~/proj>`), zero-dep raw-termios line editing (`Ctrl-R`, kind-aware `Tab` completion, live typestate hints), full POSIX job control (`&`, `Ctrl-Z`, `jobs`, `fg`, `bg`), built-in `:load`, `:plan`, `:audit` (`seccomp_unotify`), `:step` / `kline step [--ops]` (interactive audited entry & op-level continuation debugger with mid-script `[d]ebug` shells), and lossless `:export [--snapshot|--replay]`.
 
 ## Usage
 
@@ -71,6 +71,8 @@ cabal run kline -- meta         examples/recipe.kl
 cabal run kline -- meta --kv    examples/recipe.kl
 cabal run kline -- entries      examples/recipe.kl
 cabal run kline -- run --entry=build examples/recipe.kl
+cabal run kline -- step         examples/recipe.kl
+cabal run kline -- step --ops   examples/sandbox.kl
 cabal run kline -- -c 'let { MSG = "hi" }; exec echo $MSG'
 ```
 

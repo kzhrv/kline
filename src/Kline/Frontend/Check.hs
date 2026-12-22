@@ -270,11 +270,13 @@ data CheckedClosed = CheckedClosed ![CheckedOpen] !CheckedTerm
   deriving (Eq, Show)
 
 -- | Result of checking a full @.kl@ file: static metadata plus either a
--- single top-level continuation ('cmDefault') or named @entry@ blocks.
+-- single top-level continuation ('cmDefault') or named @entry@ blocks in
+-- source declaration order ('cmEntryOrder').
 data CheckedModule = CheckedModule
-  { cmMeta    :: !Meta
-  , cmEntries :: !(Map Text CheckedClosed)
-  , cmDefault :: !(Maybe CheckedClosed)
+  { cmMeta       :: !Meta
+  , cmEntries    :: !(Map Text CheckedClosed)
+  , cmEntryOrder :: ![Text]
+  , cmDefault    :: !(Maybe CheckedClosed)
   }
   deriving (Eq, Show)
 
@@ -314,16 +316,17 @@ checkModule (Script stmts) = do
   let env0 = initialEnv { ceMeta = metaMap, ceDefs = defs }
   case (entries, topStmts) of
     ([], []) ->
-      Right (CheckedModule metaMap Map.empty (Just (CheckedClosed [] (TExit 0))))
+      Right (CheckedModule metaMap Map.empty [] (Just (CheckedClosed [] (TExit 0))))
     ([], Located sp _ : _) -> do
       c <- checkClosed sp env0 topStmts
-      Right (CheckedModule metaMap Map.empty (Just c))
+      Right (CheckedModule metaMap Map.empty [] (Just c))
     (_, Located sp _ : _) ->
       Left (Diag sp "cannot mix top-level executable statements with 'entry' blocks (place top-level code inside 'entry default { ... }')")
     (_, []) -> do
       checkedEntries <- foldM (checkOneEntry env0) Map.empty entries
-      let mDef = Map.lookup "default" checkedEntries
-      Right (CheckedModule metaMap checkedEntries mDef)
+      let entryOrder = map (locVal . fst) entries
+          mDef       = Map.lookup "default" checkedEntries
+      Right (CheckedModule metaMap checkedEntries entryOrder mDef)
   where
     checkOneEntry env acc (Located sp name, body)
       | Map.member name acc =
@@ -355,7 +358,7 @@ selectEntry (Just name) m =
   case Map.lookup name (cmEntries m) of
     Just c  -> Right c
     Nothing ->
-      let avail = Map.keys (cmEntries m)
+      let avail = if null (cmEntryOrder m) then Map.keys (cmEntries m) else cmEntryOrder m
           hint  = if null avail
                     then "this script has no named 'entry' blocks"
                     else "available entries: " <> T.intercalate ", " avail
@@ -366,8 +369,9 @@ selectEntry Nothing m =
     Nothing -> case Map.toList (cmEntries m) of
       [(_, single)] -> Right single
       []            -> Right (CheckedClosed [] (TExit 0))
-      manyEntries   ->
-        Left ("multi-entry recipe requires --entry=<name> (available: " <> T.intercalate ", " (map fst manyEntries) <> ")")
+      _             ->
+        let avail = if null (cmEntryOrder m) then Map.keys (cmEntries m) else cmEntryOrder m
+        in Left ("multi-entry recipe requires --entry=<name> (available: " <> T.intercalate ", " avail <> ")")
 
 -- | Check a @.kl@ file strictly in the open @K -> K@ ('Prefix') phase
 -- (used for @env:*@ hooks and open fragments). Rejects @exec@, @exit@, @or@,

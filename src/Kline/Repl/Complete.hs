@@ -75,7 +75,7 @@ klineKeywords =
 
 replDirectives :: [Text]
 replDirectives =
-  [ ":audit", ":entries", ":export", ":help", ":load", ":plan", ":quit", ":run", ":vars" ]
+  [ ":audit", ":entries", ":export", ":help", ":load", ":plan", ":quit", ":run", ":step", ":vars" ]
 
 scopeSubcommands :: [Text]
 scopeSubcommands =
@@ -175,8 +175,18 @@ completeClause env mMod jobIds pathExecs fsEntries tokStart curTok priorWords
   | priorWords == ["scope"] =
       mk True (filter (curTok `T.isPrefixOf`) scopeSubcommands)
 
-  -- 3. `:run <entry>` or `scope from-entry [file] <entry>`
+  -- 3. `:run <entry>`, `:step [--ops] [entries...]`, or `scope from-entry [file] <entry>`
   | priorWords == [":run"] =
+      mk True (filter (curTok `T.isPrefixOf`) entryNames)
+  | priorWords == [":step"] =
+      let baseCands = ["--ops"] ++ entryNames ++ [f | null entryNames || "/" `T.isInfixOf` curTok, f <- fsEntries]
+          hits      = nub (sort (filter (curTok `T.isPrefixOf`) baseCands))
+      in mk (not (any ("/" `T.isSuffixOf`) hits)) hits
+  | priorWords == [":step", "--ops"] =
+      let baseCands = entryNames ++ [f | null entryNames || "/" `T.isInfixOf` curTok, f <- fsEntries]
+          hits      = nub (sort (filter (curTok `T.isPrefixOf`) baseCands))
+      in mk (not (any ("/" `T.isSuffixOf`) hits)) hits
+  | (":step" : _) <- priorWords =
       mk True (filter (curTok `T.isPrefixOf`) entryNames)
   | ["scope", "from-entry"] `isPrefixOfWords` priorWords && length priorWords >= 2 && not (null entryNames) && not ("/" `T.isInfixOf` curTok) =
       let entHits = filter (curTok `T.isPrefixOf`) entryNames
@@ -329,7 +339,7 @@ computeLiveHint env prior cur =
       trimmed  = T.strip combined
   in if T.null trimmed || "#" `T.isPrefixOf` trimmed
        then HintNone
-       else if any (`isWordPrefix` trimmed) [":help", ":h", ":quit", ":q", ":vars", ":entries", ":load", ":export", ":run", "jobs", "fg", "bg", "scope pop", "scope list", "scope show", "scope load", "scope from-entry", "scope scratch", "exit"]
+       else if any (`isWordPrefix` trimmed) [":help", ":h", ":quit", ":q", ":vars", ":entries", ":load", ":export", ":run", ":step", "jobs", "fg", "bg", "scope pop", "scope list", "scope show", "scope load", "scope from-entry", "scope scratch", "exit"]
          then HintNone
        else if "scope push" `isWordPrefix` trimmed
          then previewScopePush env (T.strip (T.drop 10 trimmed))

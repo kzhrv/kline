@@ -62,6 +62,7 @@ import Kline.Repl
   , initReplState
   , renderExportScript
   , replEvalLine
+  , resolveModuleSteps
   , stripTrailingBg
   , summarizeScopeTags
   )
@@ -2163,6 +2164,239 @@ testPhase2Repl = do
   pure [rLineEdit, rComplete, rLiveHint, rStopNorm, rStopAudit, rReplJobs, rPty]
 
 -- ---------------------------------------------------------------------------
+-- 20. Interactive Audited Entry & Op-Level Continuation Stepper (:step)
+
+testStepDebugger :: IO [TestResult]
+testStepDebugger = do
+  p <- getProcessID
+  let tmp      = "/tmp/kline-step-" <> show p
+      klineBin = "dist-newstyle/build/x86_64-linux/ghc-9.10.3/kline-0.1.0.0/x/kline/build/kline/kline"
+  createDirectoryIfMissing True tmp
+
+  -- 1. Declaration-order cmEntryOrder, meta.steps resolution, and CLI `kline entries`
+  let orderFile = tmp </> "order.kl"
+      orderSrc  = T.unlines
+        [ "entry zeta { exit 0 }"
+        , "entry alpha { exit 0 }"
+        , "entry middle { exit 0 }"
+        ]
+  writeFile orderFile (T.unpack orderSrc)
+  orderMod <- either (error . T.unpack . formatDiag) pure (parseScript "<ord>" orderSrc >>= checkModule)
+  metaStepMod <- either (error . T.unpack . formatDiag) pure
+    (parseScript "<msteps>" (T.unlines
+      [ "meta { steps = [\"prepare\", \"build\"] }"
+      , "entry clean { exit 0 }"
+      , "entry build { exit 0 }"
+      , "entry prepare { exit 0 }"
+      ]) >>= checkModule)
+  (ecEnt, outEnt, _) <- readProcessWithExitCode klineBin ["entries", orderFile] ""
+  let resolvedOrder = fmap (map fst) (resolveModuleSteps orderMod [])
+      resolvedMeta  = fmap (map fst) (resolveModuleSteps metaStepMod [])
+      resolvedExpl  = fmap (map fst) (resolveModuleSteps metaStepMod ["clean"])
+      resolvedBad   = case resolveModuleSteps metaStepMod ["missing"] of
+        Left err -> "unknown entry 'missing'" `T.isInfixOf` err
+        Right _  -> False
+  rOrder <- assertEq "cmEntryOrder, resolveModuleSteps (meta.steps / declaration order / explicit), and CLI entries preserve source order"
+    ( ["zeta", "alpha", "middle"]
+    , Right ["zeta", "alpha", "middle"]
+    , Right ["prepare", "build"]
+    , Right ["clean"]
+    , True
+    , ExitSuccess
+    , ["zeta", "alpha", "middle"]
+    )
+    ( cmEntryOrder orderMod
+    , resolvedOrder
+    , resolvedMeta
+    , resolvedExpl
+    , resolvedBad
+    , ecEnt
+    , T.lines (T.pack outEnt)
+    )
+
+  -- 2. Kind-aware Tab completion & live hint for :step / :step --ops
+  let cStepDir  = completePure initialEnv (Just metaStepMod) [] [] [] ":s" 2
+      cStepEnt  = completePure initialEnv (Just metaStepMod) [] [] [] ":step " 6
+      cStepOps  = completePure initialEnv (Just metaStepMod) [] [] [] ":step --ops p" 13
+      cStep2    = completePure initialEnv (Just metaStepMod) [] [] [] ":step prepare b" 15
+      hStepHint = computeLiveHint initialEnv "" ":step build"
+  rStepComp <- assertEq ":step and :step --ops Tab completion + live hint suppression"
+    ( [":step"]
+    , ["--ops", "build", "clean", "prepare"]
+    , ["prepare"]
+    , ["build"]
+    , HintNone
+    )
+    ( crMatches cStepDir
+    , crMatches cStepEnt
+    , crMatches cStepOps
+    , crMatches cStep2
+    , hStepHint
+    )
+
+  -- 3. CLI `kline step`: [v]iew, [d]ebug nested REPL, [R]un, audited seccomp_unotify denial + [s]kip
+  let recipeFile = tmp </> "recipe.kl"
+  writeFile recipeFile $ unlines
+    [ "entry prep {"
+    , "  env.set STEP_MSG \"hello-step\""
+    , "  /bin/sh -c 'echo \"prep:$STEP_MSG\"'"
+    , "}"
+    , "entry deny {"
+    , "  sec.no_new_privs"
+    , "  sec.seccomp profile=hardened"
+    , "  /usr/bin/python3 -c 'import ctypes, sys; r=ctypes.CDLL(None).syscall(425, 1, 0); sys.exit(42 if r < 0 else 0)'"
+    , "}"
+    , "entry finish {"
+    , "  /bin/echo \"finish-ok\""
+    , "}"
+    ]
+  let entryAnswers = unlines
+        [ "v"                         -- view prep Plan
+        , "d"                         -- enter nested [d]ebug shell under prep's setup prefix
+        , "/bin/sh -c 'echo \"dbg:$STEP_MSG\"'"
+        , ":quit"                     -- return cleanly to prep prompt
+        , "r"                         -- run prep -> ok (exit 0)
+        , "r"                         -- run deny -> fails exit 42 + captures io_uring_setup
+        , "s"                         -- skip failed deny
+        , ""                          -- Enter -> default [R]un finish -> ok (exit 0)
+        ]
+  (ecStep, outStep, errStep) <- readProcessWithExitCode klineBin ["step", recipeFile] entryAnswers
+  let outStepT = T.pack outStep
+  rEntryStep <- assertTrue "kline step supports [v]iew, nested [d]ebug, [R]un, audited seccomp_unotify denial capture, and [s]kip"
+    ( ecStep == ExitSuccess
+        && "==> [1/3] prep" `T.isInfixOf` outStepT
+        && "env.set STEP_MSG hello-step" `T.isInfixOf` outStepT
+        && "kline debug shell [entry: prep]" `T.isInfixOf` outStepT
+        && "dbg:hello-step" `T.isInfixOf` outStepT
+        && "prep:hello-step" `T.isInfixOf` outStepT
+        && "==> [2/3] deny" `T.isInfixOf` outStepT
+        && "[nnp+sc]" `T.isInfixOf` outStepT
+        && "FAILED (exit 42)" `T.isInfixOf` outStepT
+        && "io_uring_setup" `T.isInfixOf` outStepT
+        && "finish-ok" `T.isInfixOf` outStepT
+    )
+    ("ec=" <> show ecStep <> " out=" <> outStep <> " err=" <> errStep)
+
+  -- 4. CLI `kline step --ops`: frozen host `let capture`, `defer` LIFO cleanup,
+  --    rootless `ns.pivot_root`, mid-script `[d]ebug` BEFORE `sec.seccomp`, and `[c]ontinue`!
+  let opsFile   = tmp </> "ops.kl"
+      deferFlag = tmp </> "defer-ran.txt"
+      opsRoot   = tmp </> "ops-root"
+  writeFile opsFile $ unlines
+    [ "let { ROOT = capture { /bin/sh -c 'mkdir -p " <> opsRoot <> " && printf %s " <> opsRoot <> "' } }"
+    , "defer { /bin/sh -c 'rm -rf \"$1\" && printf cleaned > " <> deferFlag <> "' -- $ROOT }"
+    , "ns.unshare user mount map_root=false"
+    , "ns.tmpfs $ROOT size=32MiB"
+    , "ns.bind_ro /usr \"$ROOT/usr\""
+    , "ns.symlink usr/bin \"$ROOT/bin\""
+    , "ns.symlink usr/lib \"$ROOT/lib\""
+    , "ns.symlink usr/lib \"$ROOT/lib64\""
+    , "ns.pivot_root $ROOT"
+    , "sec.no_new_privs"
+    , "sec.seccomp profile=hardened"
+    , "/usr/bin/python3 -c 'import ctypes; r=ctypes.CDLL(None).syscall(425, 1, 0); print(\"ops-done:\" + str(r))'"
+    ]
+  let opsAnswers = unlines
+        [ ""   -- 1/12: let ROOT = capture ... (frozen once!)
+        , ""   -- 2/12: defer { ... } (registered for exit!)
+        , ""   -- 3/12: ns.unshare user mount
+        , ""   -- 4/12: ns.tmpfs $ROOT
+        , ""   -- 5/12: ns.bind_ro /usr
+        , ""   -- 6/12: ns.symlink bin
+        , ""   -- 7/12: ns.symlink lib
+        , ""   -- 8/12: ns.symlink lib64
+        , ""   -- 9/12: ns.pivot_root $ROOT
+        , "d"  -- before 10/12 (sec.no_new_privs): drop into live [d]ebug shell INSIDE pivot_root!
+        , "/bin/sh -c 'if [ -d /home ]; then echo PIVOT_LEAK; else echo PIVOT_DEBUG_OK; fi'"
+        , ":quit"
+        , ""   -- 10/12: sec.no_new_privs
+        , "c"  -- 11/12: [c]ontinue -> runs sec.seccomp + python3 terminal audited!
+        ]
+  (ecOps, outOps, errOps) <- readProcessWithExitCode klineBin ["step", "--ops", opsFile] opsAnswers
+  let outOpsT = T.pack outOps
+  deferRan <- doesFileExist deferFlag
+  rootStillExists <- doesDirectoryExist opsRoot
+  rOpStep <- assertTrue "kline step --ops freezes let capture, runs mid-pivot_root [d]ebug before seccomp, [c]ontinues audited, and runs defer on exit"
+    ( ecOps == ExitSuccess
+        && ("bound $ROOT = " <> T.pack (show opsRoot)) `T.isInfixOf` outOpsT
+        && "registered defer cleanup" `T.isInfixOf` outOpsT
+        && "sec: [pivot+ns:mnt]" `T.isInfixOf` outOpsT
+        && "PIVOT_DEBUG_OK" `T.isInfixOf` outOpsT
+        && "sec: [nnp+pivot+ns:mnt]" `T.isInfixOf` outOpsT
+        && "ops-done:-1" `T.isInfixOf` outOpsT
+        && "io_uring_setup" `T.isInfixOf` outOpsT
+        && deferRan
+        && not rootStillExists
+    )
+    ("ec=" <> show ecOps <> " deferRan=" <> show deferRan <> " rootExists=" <> show rootStillExists <> " out=" <> outOps <> " err=" <> errOps)
+
+  -- 5. Real Linux PTY test: outer REPL + `scope scratch` + `:load` + `:step` + nested `[d]ebug`
+  --    preserves outer TTY/sigchld session AND does not delete outer `scope scratch` dir!
+  let ptyMod = tmp </> "pty-mod.kl"
+  writeFile ptyMod $ unlines
+    [ "entry first {"
+    , "  env.set PTY_TAG \"from-first\""
+    , "  /bin/sh -c 'echo \"run1:$PTY_TAG\"'"
+    , "}"
+    , "entry second {"
+    , "  /bin/echo \"run2:ok\""
+    , "}"
+    ]
+  let ptyDriver = unlines
+        [ "import os, pty, re, select, subprocess, time"
+        , "master, slave = pty.openpty()"
+        , "env = dict(os.environ, XDG_STATE_HOME=" <> show tmp <> ")"
+        , "p = subprocess.Popen([" <> show klineBin <> ", 'repl'], stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True, start_new_session=True)"
+        , "os.close(slave)"
+        , "def drain(wait=0.25):"
+        , "  out = b''"
+        , "  end = time.time() + wait"
+        , "  while time.time() < end:"
+        , "    r, _, _ = select.select([master], [], [], 0.05)"
+        , "    if r:"
+        , "      try:"
+        , "        chunk = os.read(master, 4096)"
+        , "        if not chunk: break"
+        , "        out += chunk"
+        , "      except OSError: break"
+        , "  return out"
+        , "def send(s, wait=0.3):"
+        , "  os.write(master, s.encode())"
+        , "  return drain(wait)"
+        , "buf = drain(0.4)"
+        , "buf += send('scope scratch /tmp/kline-pty-work\\r', 0.35)"
+        , "m = re.search(r'(/tmp/kline-scratch-[0-9-]+)', buf.decode('utf-8', 'replace'))"
+        , "assert m, f'no scratch dir in {buf!r}'"
+        , "scratch_dir = m.group(1)"
+        , "assert os.path.isdir(scratch_dir), f'missing {scratch_dir}'"
+        , "buf += send(':load " <> ptyMod <> "\\r', 0.3)"
+        , "buf += send(':step\\r', 0.3)"
+        , "buf += send('d\\r', 0.35)"
+        , "buf += send('/bin/sh -c \\'echo dbg:$PTY_TAG\\'\\r', 0.35)"
+        , "buf += send(':quit\\r', 0.35)"
+        , "assert os.path.isdir(scratch_dir), f'nested debug deleted outer scratch dir {scratch_dir}!'"
+        , "buf += send('r\\r', 0.35)"
+        , "buf += send('r\\r', 0.35)"
+        , "buf += send('echo AFTER_STEP_ALIVE\\r', 0.35)"
+        , "buf += send(':quit\\r', 0.4)"
+        , "rc = p.wait(timeout=5)"
+        , "os.close(master)"
+        , "txt = buf.decode('utf-8', 'replace')"
+        , "assert rc == 0, f'rc={rc} txt={txt!r}'"
+        , "for needle in ['dbg:from-first', 'run1:from-first', 'run2:ok', 'AFTER_STEP_ALIVE']:"
+        , "  assert needle in txt, f'missing {needle} in {txt!r}'"
+        , "assert not os.path.exists(scratch_dir), f'outer scratch dir leaked after outer quit: {scratch_dir}'"
+        , "print('PTY_STEP_OK')"
+        ]
+  (ecPtyStep, outPtyStep, errPtyStep) <- readProcessWithExitCode "/usr/bin/python3" ["-c", ptyDriver] ""
+  rPtyStep <- assertTrue "Real Linux PTY :step + nested [d]ebug preserves outer TTY session & scope scratch until outer :quit"
+    (ecPtyStep == ExitSuccess && "PTY_STEP_OK" `T.isInfixOf` T.pack outPtyStep)
+    ("ec=" <> show ecPtyStep <> " out=" <> outPtyStep <> " err=" <> errPtyStep)
+
+  removeDirectoryRecursive tmp
+  pure [rOrder, rStepComp, rEntryStep, rOpStep, rPtyStep]
+
+-- ---------------------------------------------------------------------------
 -- Main
 
 main :: IO ()
@@ -2187,6 +2421,7 @@ main = do
     , testHardening
     , testPipeSugarAndRepl
     , testPhase2Repl
+    , testStepDebugger
     ]
   let failures = [ (n, m) | Fail n m <- results ]
       passed   = length [ () | Pass _ <- results ]
