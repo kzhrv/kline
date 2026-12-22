@@ -2,7 +2,7 @@
 
 > *What happens when you take Unix chain-loading to its logical conclusion, realize it is the delimited continuation monad `Cont`, and rebuild it for modern Linux?*
 
-This primer explains **why `kline` exists**, the **Haskell / PL theory behind its design**, and walks progressively from a 3-line launcher to a full rootless Linux sandbox with pre-bound sockets, Landlock, seccomp, and compile-time security typestate.
+This primer explains **why `kline` exists**, the **Haskell / PL theory behind its design**, and walks progressively from a 3-line launcher to rootless `pivot_root` + Landlock + seccomp sandboxes, compile-time security typestate, an interactive transactional-scope REPL with POSIX job control, and an op-level continuation debugger (`:step`).
 
 ---
 
@@ -278,6 +278,9 @@ gamma
   tr "a-z" "A-Z"
 }
 
+# Statement-level `|` sugar desugars to the exact same `pipeAll` AST
+run echo "hello world" | tr "a-z" "A-Z" | cut -d " " -f1
+
 # Bounded parallel loop (single-threaded forkProcess + getAnyProcessStatus)
 run echo "== parallel for (jobs=2) =="
 for item in @ITEMS jobs=2 {
@@ -411,27 +414,33 @@ Raw Linux sandboxing has sharp ordering requirements that normally blow up with 
 
 ```haskell
 data SecState = SecState
-  { secNoNewPrivs  :: !Bool      -- required before landlock / seccomp
-  , secPriv        :: !PrivState -- PrivNormal -> PrivUnpriv on sec.uidgid
-  , secKeptNetBind :: !Bool      -- NET_BIND_SERVICE retained?
-  , secHasUtsNs    :: !Bool      -- uts namespace entered?
-  , secHasMountNs  :: !Bool      -- mount namespace entered?
-  , secLandlocked  :: !Bool
-  , secSeccomped   :: !Bool
+  { secNoNewPrivs   :: !Bool      -- required before landlock / seccomp
+  , secPriv         :: !PrivState -- PrivNormal -> PrivUnpriv on sec.uidgid
+  , secKeptNetBind  :: !Bool      -- NET_BIND_SERVICE retained?
+  , secHasUtsNs     :: !Bool      -- uts namespace entered?
+  , secHasMountNs   :: !Bool      -- mount namespace entered?
+  , secHasNetNs     :: !Bool      -- net namespace entered?
+  , secUserNsCaps   :: !Bool      -- fresh userns capabilities active?
+  , secCapsDropped  :: !Bool      -- SYS_ADMIN dropped?
+  , secLandlocked   :: !Bool
+  , secNetDenied    :: !Bool      -- Landlock net none without tcp_bind?
+  , secSeccomped    :: !Bool
+  , secMountBlocked :: !Bool      -- seccomp profile=hardened denies mount/pivot_root?
   }
 ```
 
 Across `splice` and `splice match` arms, `Check.hs` computes the conservative $n$-ary meet (`joinSec`):
-- **Positive guarantees** (`secNoNewPrivs`, `secHasUtsNs`, `secHasMountNs`, `secKeptNetBind`) use **`&&`**—all arms (including `_`, or the pre-match state if `_` is omitted) must establish them for downstream code to rely on them.
-- **Irreversible privilege loss** (`secPriv == PrivUnpriv`) uses **`||`**—if *either* branch drops privileges via `sec.uidgid`, downstream code cannot assume root.
+- **Positive guarantees** (`secNoNewPrivs`, `secHasUtsNs`, `secHasMountNs`, `secHasNetNs`, `secKeptNetBind`) use **`&&`**—all arms (including `_`, or the pre-match state if `_` is omitted) must establish them for downstream code to rely on them.
+- **Irreversible losses/restrictions** (`secPriv == PrivUnpriv`, `secCapsDropped`, `secNetDenied`, `secMountBlocked`) use **`||`**—if *either* branch drops privileges, drops `SYS_ADMIN`, blocks networking, or blocks `mount`, downstream code cannot assume otherwise.
 - **Isolated child blocks** (`guard`, `capture`, `for`, `if`, `timeout`) inherit the parent's `SecState` (matching Linux `fork()`), without leaking child transitions back to the parent.
 
 That catches real kernel bugs at `kline check` time:
 - `sec.landlock` or `sec.seccomp` before `sec.no_new_privs` → **compile error**
-- `sec.cap_drop` after `sec.uidgid` → **compile error**
-- `fd.listen_tcp` on port `< 1024` after `sec.uidgid` (without keeping `NET_BIND_SERVICE`) → **compile error**
-- `ns.unshare net` (without `user`) or `ns.hostname` (without `uts`) after `sec.uidgid` → **compile error**
-- `ns.tmpfs`, `ns.bind_ro`, or `ns.bind_rw` before `ns.unshare ... mount` → **compile error**
+- `sec.cap_drop` after `sec.uidgid` (unless a fresh `ns.unshare user` granted userns caps) → **compile error**
+- `fd.listen_tcp` on port `< 1024` after `sec.uidgid` / `sec.cap_drop all` (without keeping `NET_BIND_SERVICE`, which `kline` preserves across `sec.uidgid` via `PR_SET_KEEPCAPS` + ambient caps) → **compile error**
+- `fd.listen_tcp` after `sec.landlock { net none }` (without an explicit `tcp_bind` exception) → **compile error**
+- `ns.unshare net` (without `user`) or `ns.hostname` (without `uts` or after `sec.cap_drop all`) after `sec.uidgid` → **compile error**
+- `ns.tmpfs`, `ns.bind_ro`, `ns.bind_rw`, `ns.pivot_root`, or `ns.remount_ro` before `ns.unshare ... mount`, or after `sec.seccomp profile=hardened` / `sec.cap_drop all` → **compile error**
 
 *(Systems note: Linux returns `EINVAL` from `unshare(CLONE_NEWUSER)` if the process has >1 OS thread. `kline` builds with `-rtsopts -with-rtsopts=-V0` to disable GHC's background `ghc_ticker` thread so `unshare` runs in-process with PID stability, and [Posix.hs](src/Kline/Backend/Posix.hs) also includes a fork fallback when embedded as a library without `-V0`.)*
 
@@ -497,6 +506,153 @@ See the full runnable version in [examples/recipe.kl](examples/recipe.kl).
 
 ---
 
+### Level 9: Rootless `ns.pivot_root` Minimal Rootfs, Canonical Plans & `seccomp_unotify` Auditing
+
+Landlock denies access to forbidden host paths (`EACCES`), but **rootless `ns.pivot_root`** removes them from the mount table entirely—so host `/home`, `/root`, `/run`, and hardware `/dev/*` nodes return **`ENOENT`** before Landlock even runs:
+
+```text
+#!/usr/bin/env kline
+
+let {
+  WORK = capture { mktemp -d }
+}
+defer { rm -rf $WORK }
+
+# 1. Enter unprivileged user + mount + net + uts namespaces (keeping real UID!)
+ns.unshare user net mount uts map_root=false
+ns.hostname "kline-pivot"
+
+# 2. Assemble a minimal read-only rootfs skeleton in an ephemeral tmpfs
+ns.tmpfs /mnt size=64MiB
+ns.bind_ro /usr /mnt/usr
+ns.symlink usr/bin /mnt/bin
+ns.symlink usr/lib /mnt/lib
+ns.symlink usr/lib /mnt/lib64
+ns.tmpfs /mnt/dev size=4MiB
+ns.bind_rw /dev/null /mnt/dev/null
+ns.bind_rw $WORK /mnt/work
+
+# 3. Swap rootfs, drop old host mounts, and lock / read-only
+ns.pivot_root /mnt
+ns.remount_ro /
+
+# 4. Defense-in-depth: drop userns caps + Landlock + hardened seccomp
+sec.cap_drop all
+sec.no_new_privs
+sec.landlock { ro /usr; rw /work /dev/null; net none; scope signals abstract_unix }
+sec.seccomp profile=hardened
+
+fs.cd /work
+/bin/sh -c 'ls / ; test ! -d /home && echo "host /home is ENOENT"'
+```
+
+**Canonical Round-Trippable Plans (`Kline.Backend.Plan`):**
+Every `kline plan` output (and Haskell `renderPlan` / `renderModulePlan`) emits strictly valid, parseable `.kl` assembly:
+```sh
+kline plan examples/sandbox.kl | kline check -
+```
+The inspected/attested plan *is* the executable continuation—zero drift between what you audit and what runs.
+
+**Cold-Path `seccomp_unotify` Auditing (`runPosixAudited`):**
+When you want to see *why* a sandboxed binary failed without weakening enforcement, `Kline.Backend.Posix.runPosixAudited` (and `:audit` / `:step` in the REPL) installs a `SECCOMP_FILTER_FLAG_NEW_LISTENER` supervisor in the parent process:
+- Allowed syscalls stay **100% kernel fast-path** (zero overhead).
+- Denied `sec.seccomp` syscalls (e.g., `io_uring_setup`, `ptrace`) and offline `net:none` IPv4/IPv6 `connect(2)` attempts trap cleanly to the parent, record `(comm, syscall/target)`, and reply `-EPERM` / `-EACCES`—zero enforcement bypass!
+
+---
+
+### Level 10: Interactive Sandbox & Supervision Shell (`kline repl`)
+
+In batch mode, `kline` mutates the current process and vanishes on `execve()`. An interactive shell must stay alive—and **must never irreversibly Landlock or seccomp itself**.
+
+`kline`'s `Open` vs. `Closed` phase split solves this cleanly by dividing session state in two:
+1. **Reversible host state** (when no scope is active): `cd`, `env.set`, `env.unset`, `umask`, `let` bindings (`$scalar` / `@list`), `def` thunks, and `:load`ed `meta`/entries.
+2. **A transactional stack of checked `Prefix` frames (`ScopeFrame`)**: irreversible kernel transitions (`ns.unshare`, `ns.pivot_root`, `sec.no_new_privs`, `sec.landlock`, `sec.seccomp`, `env.clear`, `fd.heredoc`) are pushed onto the active scope stack instead of mutating the shell process. Every command runs in a forked child with full fused setup + `execve()`, while the parent shell stays alive and un-sandboxed.
+
+When a scope is active, `cd`, `env.set`, `env.unset`, `umask`, and `let` append **transactionally** to the top scope frame—so `env.set` survives an earlier `env.clear`, `cd /work` works inside `ns.pivot_root` (even if `/work` doesn't exist on the host!), and everything reverts cleanly on `scope pop`.
+
+```text
+$ kline
+kline:~/proj> let { FILES = fs.glob "*.kl" }
+kline:~/proj> scope scratch /work                       # persistent host temp dir bound at /work
+pushed scratch scope 'scratch': /tmp/kline-scratch-1234-0 -> /work
+
+kline[scratch|ns:mnt+scratch]:~/proj> scope push box {
+...   sec.no_new_privs
+...   sec.landlock { ro /etc; rx /usr /lib /lib64 /bin; rw /work; net none }
+...   sec.seccomp profile=hardened
+... }
+
+# Live SecState badge in the prompt!
+kline[scratch/box|nnp+ll+net:none+sc+ns:mnt+scratch]:~/proj> ls /work
+kline[scratch/box|nnp+ll+net:none+sc+ns:mnt+scratch]:~/proj> :plan curl https://example.com
+kline[scratch/box|nnp+ll+net:none+sc+ns:mnt+scratch]:~/proj> :audit python3 -c 'import ctypes; ctypes.CDLL(None).syscall(425, 1, 0)'
+[audit] exit=0, 1 kernel denial(s):
+  seccomp(python3): io_uring_setup (#425)
+
+# Turn an interactive session into a zero-overhead execve() .kl script!
+kline[scratch/box|nnp+ll+net:none+sc+ns:mnt+scratch]:~/proj> :export --replay run-box.kl
+kline[scratch/box|nnp+ll+net:none+sc+ns:mnt+scratch]:~/proj> scope pop
+kline[scratch|ns:mnt+scratch]:~/proj> scope pop         # deletes /tmp/kline-scratch-1234-0
+```
+
+**Interactive superpowers built into `Kline.Repl` (still zero external Hackage deps):**
+- **Zero-dep raw-termios line editor (`Kline.Repl.LineEdit`):** single-threaded `poll()` loop (`-V0` safe), standard bindings (`Ctrl-A/E/K/U/W/L`, word movement), persistent history at `$XDG_STATE_HOME/kline/history` with `Ctrl-R` incremental reverse search, and multiline `{ ... }` / `"""..."""` continuations.
+- **Kind-aware Tab completion & live typestate preview (`Kline.Repl.Complete`):** `$` completes *only* `KindScalar` variables; `@` completes *only* `KindList` variables; namespaces (`sec.`, `ns.`, `fd.`, ...), `scope` subcommands, `:step` / `:run` module entries, `def` thunks, and `%job` IDs all complete cleanly. While typing, `computeLiveHint` checks your buffer against `currentCheckEnv` in microseconds and displays dim inline typestate/kind errors or `prefix ok: +nnp +sc` previews.
+- **Full POSIX job control + resumable `:audit`:** foreground `setpgid` / `tcsetpgrp` handoff, trailing `&`, `Ctrl-Z`, `jobs`, `fg [%id]`, and `bg [%id]`. Even backgrounded `:audit <cmd> &` jobs keep their `seccomp_unotify` listener FDs drained inside the prompt's `poll()` loop so audited children never stall in the kernel.
+- **Recipe inspection:** `:load <file.kl>`, `:entries`, `:run [entry] [&]`, `scope load <prefix.kl>`, and `scope from-entry [--full] <file.kl> [entry]` let you drop straight into any recipe entry's exact sandbox!
+
+---
+
+### Level 11: Interactive Audited Entry & Op-Level Continuation Debugger (`:step` / `kline step`)
+
+Because every `.kl` recipe is already a statically checked list of entries (`cmEntryOrder` or `meta.steps`) and every entry is a flat list of `CheckedOpen` ops followed by a `CheckedTerm`, `kline` ships a built-in two-level audited debugger—usable both standalone (`kline step`) and inside the REPL (`:step`):
+
+#### 1. Entry-Level Stepping (`kline step examples/recipe.kl`)
+Walks entries in `meta.steps` order (falling back to source declaration order `cmEntryOrder`), showing each entry's static `[SecState]` badge and running every step under `seccomp_unotify` auditing:
+
+```text
+$ kline step examples/recipe.kl
+==> [1/2] build  [nnp+sc+ns:mnt,net,uts+tmpfs:ephemeral] (10 op(s))
+Step [build]: [R]un / [v]iew / [d]ebug / [o]ps / [s]kip / [q]uit? d
+kline debug shell [entry: build] (:quit or Ctrl-D to return to stepper)
+kline[build|...]:~/proj> :plan
+kline[build|...]:~/proj> :quit
+Step [build]: [R]un / [v]iew / [d]ebug / [o]ps / [s]kip / [q]uit? r
+demo-pkg-1.2.0
+==> [1/2] build: ok (exit 0)
+```
+On failure, `kline step` prints any captured `seccomp_unotify` denials and enters a recovery loop (`[r]etry / [d]ebug / [o]ps / [v]iew / [s]kip / [q]uit`).
+
+#### 2. Op-Level Continuation Stepping (`kline step --ops` or `[o]ps`)
+Because `CheckedClosed` is literally `[CheckedOpen]` + `CheckedTerm`, you can **pause between any two kernel transitions** in a script—for example, *after* `ns.pivot_root` and *before* `sec.seccomp`—and drop into a live `[d]ebug` shell at that exact continuation point:
+
+```text
+$ kline step --ops examples/sandbox.kl
+[1/13] let { ROLE = env.get SANDBOX_ROLE default=worker }
+Op [1/13]: [S]tep / [c]ontinue / [d]ebug / [v]iew / [k]ip / [q]uit?
+  -> bound $ROLE = "worker"
+...
+[5/13] ns.unshare user net uts
+Op [5/13]: [S]tep / [c]ontinue / [d]ebug / [v]iew / [k]ip / [q]uit?
+  -> sec: [ns:net,uts]
+...
+[9/13] sec.no_new_privs  [ns:net,uts]
+Op [9/13]: [S]tep / [c]ontinue / [d]ebug / [v]iew / [k]ip / [q]uit? d
+kline debug shell [step:script before op 9/13] (:quit or Ctrl-D to return)
+kline[step:script|ns:net,uts]:~/proj> hostname
+kline-sandbox
+kline[step:script|ns:net,uts]:~/proj> :quit
+Op [9/13]: [S]tep / [c]ontinue / [d]ebug / [v]iew / [k]ip / [q]uit? c
+  -> completed (exit 0)
+```
+
+Notice how faithful this is to continuation semantics:
+- Pre-sandbox `let` bindings (like `let { TMP = capture { mktemp -d } }`) are evaluated **once** and frozen so subsequent stepped ops and `[d]ebug` commands share the exact same temp directory.
+- `defer { ... }` blocks are snapshotted with the prefix active at registration time and run in LIFO order inside `finally` when op-stepping exits (even on `[q]uit`).
+- Pressing `[c]ontinue` fuses all remaining ops + terminal action into a single audited execution.
+
+---
+
 ## 4. Using `kline` Directly as a Haskell eDSL (One Program, Three Backends)
 
 Because the `.kl` frontend lowers into the exact same `KlineTerm r` algebra, you can write orchestration scripts directly in Haskell and run the **exact same polymorphic program** on all three backends:
@@ -551,21 +707,27 @@ Now instantiate `r` three ways—zero code changes:
 | [Kline.Cont](src/Kline/Cont.hs) | `Phase` (`Open`/`Closed`), `Kline p r a`, `closed` (`reset`), `prefix` (`K -> K`) |
 | [Kline.Types](src/Kline/Types.hs) | `OpenMode`, `RlimitKind`, `LandlockRule`, `Cap`, `NsKind`, `SeccompSpec`, `Sig`, `Arg`, `Cond` |
 | [Kline.Algebra](src/Kline/Algebra.hs) | Tagless-final `KlineOpen` / `KlineTerm` + monadic combinators |
-| [Kline.Backend.Posix](src/Kline/Backend/Posix.hs) | In-process syscall fuser + `execve` vanishing (`cbits/kline_linux.c`) |
-| [Kline.Backend.Sim](src/Kline/Backend/Sim.hs) | Pure deterministic mock OS with fork isolation & simulated Landlock |
-| [Kline.Backend.Plan](src/Kline/Backend/Plan.hs) | Symbolic dry-run continuation visualizer |
+| [Kline.Backend.Posix](src/Kline/Backend/Posix.hs) | In-process syscall fuser, `execve` vanishing, job control & `seccomp_unotify` audit (`cbits/kline_linux.c`) |
+| [Kline.Backend.Sim](src/Kline/Backend/Sim.hs) | Pure deterministic mock OS with fork isolation & simulated Landlock / `pivot_root` |
+| [Kline.Backend.Plan](src/Kline/Backend/Plan.hs) | Canonical, round-trippable `.kl` assembly & multi-entry module serializer |
 | [Kline.Frontend.Meta](src/Kline/Frontend/Meta.hs) | Pure static `meta { ... }` data model + JSON / `--kv` serializers |
-| [Kline.Frontend.*](src/Kline/Frontend/Check.hs) | Single-pass `Lexer`, LL(1) `Parser`, static + typestate `Check`, `Lower` to `Kline` |
+| [Kline.Frontend.*](src/Kline/Frontend/Check.hs) | Single-pass `Lexer`, LL(1) `Parser`, static + typestate `Check` (`cmEntryOrder`), `Lower` to `Kline` |
 | [Kline.Hooks](src/Kline/Hooks.hs) | Recursive `include` loader with cycle detection + phase-checked `hooks.d/` orchestration |
+| [Kline.Repl](src/Kline/Repl.hs) | Transactional `Prefix` scope stack, job control, `:audit`, `:export`, and `:step` / `runStep` debugger |
+| [Kline.Repl.Complete](src/Kline/Repl/Complete.hs) | Pure kind-aware `$scalar`/`@list` Tab completion & inline live typestate preview |
+| [Kline.Repl.LineEdit](src/Kline/Repl/LineEdit.hs) | Zero-dep raw-termios line editor, single-threaded `poll()` multiplexer, persistent history & `Ctrl-R` |
 
 ### CLI Cheatsheet
 
 ```sh
-kline check [--prefix] script.kl              # parse + static/typestate verify (or open prefix hook)
-kline meta  [--kv]     recipe.kl              # extract static meta { ... } with zero execution
-kline entries          recipe.kl              # list named entry blocks
-kline plan  [--entry=NAME] script.kl          # print symbolic continuation plan
-kline run   [--entry=NAME] script.kl -- args  # run via Posix fuser (vanishes on exec)
-kline script.kl arg1 arg2                     # direct shebang execution
+kline                                               # interactive sandbox REPL (on TTY)
+kline repl [--load=<f>] [--scope-entry=<f>:<e>]     # launch REPL with preloaded module/scope
+kline step [--ops] [--entry=NAME] recipe.kl [e...]  # audited entry or op-level continuation debugger
+kline check [--prefix] script.kl|-                  # parse + static/typestate verify (- reads stdin)
+kline meta  [--kv]     recipe.kl|-                  # extract static meta { ... } with zero execution
+kline entries          recipe.kl|-                  # list named entry blocks (source declaration order)
+kline plan  [--entry=NAME] script.kl|-              # print canonical executable continuation plan
+kline run   [--entry=NAME] script.kl -- args        # run via Posix fuser (vanishes on exec)
+kline script.kl arg1 arg2                           # direct shebang execution
 kline -c 'let { A = "hi" }; echo $A'
 ```
