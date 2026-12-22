@@ -23,6 +23,7 @@
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -31,6 +32,7 @@
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1790,13 +1792,18 @@ int kline_cgroup_kill(const char *cg_dir) {
 }
 
 /* ---------------------------------------------------------------------------
- * Interactive foreground TTY & process-group helpers (Phase 1 REPL)
+ * Interactive TTY, raw termios, signalfd(SIGCHLD) & resumable audit/job shims
  * --------------------------------------------------------------------------- */
 
 static int kline_tty_saved = 0;
 static pid_t kline_saved_fg_pgrp = -1;
 static pid_t kline_saved_self_pgrp = -1;
 static int kline_changed_self_pgrp = 0;
+static struct termios kline_saved_termios;
+static int kline_termios_saved = 0;
+static sigset_t kline_saved_sigmask;
+static int kline_sigmask_saved = 0;
+static int kline_sigchld_fd = -1;
 static struct sigaction kline_sa_int;
 static struct sigaction kline_sa_quit;
 static struct sigaction kline_sa_tstp;
@@ -1812,9 +1819,46 @@ static void set_sig_disp(int sig, void (*handler)(int), struct sigaction *old_sa
   (void)sigaction(sig, &sa, old_sa);
 }
 
+static void drain_sigchld_fd_one(int sfd) {
+  if (sfd < 0) return;
+  struct signalfd_siginfo infos[16];
+  while (read(sfd, infos, sizeof(infos)) > 0) {}
+}
+
+void kline_child_reset_sigmask(void) {
+  if (kline_sigchld_fd >= 0) {
+    close(kline_sigchld_fd);
+    kline_sigchld_fd = -1;
+  }
+  if (kline_sigmask_saved) {
+    (void)sigprocmask(SIG_SETMASK, &kline_saved_sigmask, NULL);
+    kline_sigmask_saved = 0;
+  }
+}
+
 int kline_tty_init_shell(void) {
+  /* Always block SIGCHLD into a high CLOEXEC signalfd so job control
+     (WUNTRACED + background reaping) works both on TTYs and in non-TTY tests. */
+  if (!kline_sigmask_saved) {
+    sigset_t blk;
+    sigemptyset(&blk);
+    sigaddset(&blk, SIGCHLD);
+    if (sigprocmask(SIG_BLOCK, &blk, &kline_saved_sigmask) == 0) {
+      kline_sigmask_saved = 1;
+      int sfd = signalfd(-1, &blk, SFD_NONBLOCK | SFD_CLOEXEC);
+      if (sfd >= 0) {
+        kline_sigchld_fd = kline_relocate_high_cloexec(sfd);
+      }
+    }
+  }
+
   if (!isatty(STDIN_FILENO)) {
     return 0;
+  }
+  if (!kline_termios_saved) {
+    if (tcgetattr(STDIN_FILENO, &kline_saved_termios) == 0) {
+      kline_termios_saved = 1;
+    }
   }
   pid_t fg = tcgetpgrp(STDIN_FILENO);
   pid_t self_pgrp = getpgrp();
@@ -1842,30 +1886,93 @@ int kline_tty_init_shell(void) {
 }
 
 int kline_tty_restore_shell(void) {
-  if (!kline_tty_saved) {
-    return 0;
+  if (kline_termios_saved && isatty(STDIN_FILENO)) {
+    (void)tcsetattr(STDIN_FILENO, TCSADRAIN, &kline_saved_termios);
   }
-  if (kline_changed_self_pgrp && kline_saved_self_pgrp > 0) {
-    (void)setpgid(0, kline_saved_self_pgrp);
+  kline_termios_saved = 0;
+
+  if (kline_tty_saved) {
+    if (kline_changed_self_pgrp && kline_saved_self_pgrp > 0) {
+      (void)setpgid(0, kline_saved_self_pgrp);
+    }
+    if (kline_saved_fg_pgrp > 0 && isatty(STDIN_FILENO)) {
+      (void)tcsetpgrp(STDIN_FILENO, kline_saved_fg_pgrp);
+    }
+    (void)sigaction(SIGINT,  &kline_sa_int,  NULL);
+    (void)sigaction(SIGQUIT, &kline_sa_quit, NULL);
+    (void)sigaction(SIGTSTP, &kline_sa_tstp, NULL);
+    (void)sigaction(SIGTTIN, &kline_sa_ttin, NULL);
+    (void)sigaction(SIGTTOU, &kline_sa_ttou, NULL);
+    kline_tty_saved = 0;
+    kline_saved_fg_pgrp = -1;
+    kline_saved_self_pgrp = -1;
+    kline_changed_self_pgrp = 0;
   }
-  if (kline_saved_fg_pgrp > 0 && isatty(STDIN_FILENO)) {
-    (void)tcsetpgrp(STDIN_FILENO, kline_saved_fg_pgrp);
+
+  if (kline_sigchld_fd >= 0) {
+    close(kline_sigchld_fd);
+    kline_sigchld_fd = -1;
   }
-  (void)sigaction(SIGINT,  &kline_sa_int,  NULL);
-  (void)sigaction(SIGQUIT, &kline_sa_quit, NULL);
-  (void)sigaction(SIGTSTP, &kline_sa_tstp, NULL);
-  (void)sigaction(SIGTTIN, &kline_sa_ttin, NULL);
-  (void)sigaction(SIGTTOU, &kline_sa_ttou, NULL);
-  kline_tty_saved = 0;
-  kline_saved_fg_pgrp = -1;
-  kline_saved_self_pgrp = -1;
-  kline_changed_self_pgrp = 0;
+  if (kline_sigmask_saved) {
+    (void)sigprocmask(SIG_SETMASK, &kline_saved_sigmask, NULL);
+    kline_sigmask_saved = 0;
+  }
   return 0;
 }
 
-int kline_tty_setup_child(int allow_tstp) {
+int kline_tty_set_raw(void) {
+  if (!kline_termios_saved || !isatty(STDIN_FILENO)) {
+    return 0;
+  }
+  struct termios raw = kline_saved_termios;
+  raw.c_iflag &= ~(tcflag_t)(ICRNL | IXON | BRKINT | INPCK | ISTRIP);
+  raw.c_lflag &= ~(tcflag_t)(ECHO | ICANON | IEXTEN | ISIG);
+  raw.c_cc[VMIN] = 1;
+  raw.c_cc[VTIME] = 0;
+  return tcsetattr(STDIN_FILENO, TCSADRAIN, &raw);
+}
+
+int kline_tty_set_cooked(void) {
+  if (!kline_termios_saved || !isatty(STDIN_FILENO)) {
+    return 0;
+  }
+  return tcsetattr(STDIN_FILENO, TCSADRAIN, &kline_saved_termios);
+}
+
+int kline_tty_get_cols(void) {
+  struct winsize ws;
+  memset(&ws, 0, sizeof(ws));
+  if (isatty(STDIN_FILENO) && ioctl(STDIN_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) {
+    return (int)ws.ws_col;
+  }
+  return 80;
+}
+
+void *kline_termios_alloc_capture(void) {
+  if (!isatty(STDIN_FILENO)) return NULL;
+  struct termios *t = malloc(sizeof(struct termios));
+  if (!t) return NULL;
+  if (tcgetattr(STDIN_FILENO, t) < 0) {
+    free(t);
+    return NULL;
+  }
+  return t;
+}
+
+void kline_termios_restore(const void *ptr) {
+  if (ptr && isatty(STDIN_FILENO)) {
+    (void)tcsetattr(STDIN_FILENO, TCSADRAIN, (const struct termios *)ptr);
+  }
+}
+
+void kline_termios_free(void *ptr) {
+  free(ptr);
+}
+
+int kline_tty_setup_child(int grab_tty, int allow_tstp) {
+  kline_child_reset_sigmask();
   (void)setpgid(0, 0);
-  if (isatty(STDIN_FILENO)) {
+  if (grab_tty && isatty(STDIN_FILENO)) {
     (void)tcsetpgrp(STDIN_FILENO, getpid());
   }
   set_sig_disp(SIGINT,  SIG_DFL, NULL);
@@ -1885,9 +1992,410 @@ int kline_tty_give_fg(pid_t child_pgid) {
   return 0;
 }
 
+int kline_tty_set_bg_pgid(pid_t child_pgid) {
+  if (child_pgid <= 0) return 0;
+  (void)setpgid(child_pgid, child_pgid);
+  return 0;
+}
+
 int kline_tty_reclaim_fg(void) {
   if (isatty(STDIN_FILENO)) {
     (void)tcsetpgrp(STDIN_FILENO, getpgrp());
   }
   return 0;
+}
+
+int kline_cont_pgrp(pid_t pgid) {
+  if (pgid <= 0) {
+    errno = EINVAL;
+    return -1;
+  }
+  return kill(-pgid, SIGCONT);
+}
+
+int kline_poll_job_pid(pid_t pid, int *out_code) {
+  int wstatus = 0;
+  pid_t w;
+  do {
+    w = waitpid(pid, &wstatus, WNOHANG | WUNTRACED);
+  } while (w < 0 && errno == EINTR);
+  if (w == 0) return 0;
+  if (w < 0) return -1;
+  if (WIFSTOPPED(wstatus)) {
+    *out_code = WSTOPSIG(wstatus);
+    return 2;
+  }
+  *out_code = normalize_wstatus(wstatus);
+  return 1;
+}
+
+/* ---------------------------------------------------------------------------
+ * Resumable seccomp_unotify audit session (survives Ctrl-Z / fg / bg)
+ * --------------------------------------------------------------------------- */
+
+typedef struct kline_audit_session {
+  int sock_fd;
+  int sock_open;
+  int aud_fd;
+  int notif_fds[KLINE_MAX_AUDIT_NOTIFS];
+  int n_notifs;
+  int event_count;
+} kline_audit_session;
+
+kline_audit_session *kline_audit_session_create(int *out_child_sv1) {
+  int sv0 = -1, sv1 = -1;
+  if (kline_socketpair_cloexec(&sv0, &sv1) < 0) {
+    return NULL;
+  }
+  int aud_fd = kline_audit_memfd();
+  kline_audit_session *s = calloc(1, sizeof(kline_audit_session));
+  if (!s) {
+    close(sv0);
+    close(sv1);
+    if (aud_fd >= 0) close(aud_fd);
+    errno = ENOMEM;
+    return NULL;
+  }
+  s->sock_fd = kline_relocate_high_cloexec(sv0);
+  s->sock_open = 1;
+  s->aud_fd = (aud_fd >= 0) ? kline_relocate_high_cloexec(aud_fd) : -1;
+  s->n_notifs = 0;
+  s->event_count = 0;
+  *out_child_sv1 = sv1;
+  return s;
+}
+
+int kline_audit_session_fd(const kline_audit_session *s) {
+  return s ? s->aud_fd : -1;
+}
+
+void kline_audit_session_drain(kline_audit_session *s) {
+  if (!s) return;
+  if (s->sock_open && s->sock_fd >= 0) {
+    drain_audit_sock(s->sock_fd, &s->sock_open, s->notif_fds, &s->n_notifs);
+  }
+#if defined(SECCOMP_IOCTL_NOTIF_RECV) && defined(SECCOMP_IOCTL_NOTIF_SEND) && defined(SECCOMP_USER_NOTIF_FLAG_CONTINUE)
+  if (s->n_notifs > 0) {
+    struct pollfd drain_pfds[KLINE_MAX_AUDIT_NOTIFS];
+    for (int i = 0; i < s->n_notifs; i++) {
+      drain_pfds[i].fd = s->notif_fds[i];
+      drain_pfds[i].events = POLLIN;
+      drain_pfds[i].revents = 0;
+    }
+    if (poll(drain_pfds, (nfds_t)s->n_notifs, 0) > 0) {
+      int w = 0;
+      for (int i = 0; i < s->n_notifs; i++) {
+        if (drain_pfds[i].revents & POLLIN) {
+          handle_seccomp_notif(s->notif_fds[i], s->aud_fd, &s->event_count);
+        }
+        if (drain_pfds[i].revents & (POLLHUP | POLLERR)) {
+          close(s->notif_fds[i]);
+        } else {
+          s->notif_fds[w++] = s->notif_fds[i];
+        }
+      }
+      s->n_notifs = w;
+    }
+  }
+#endif
+}
+
+void kline_audit_session_close(kline_audit_session *s) {
+  if (!s) return;
+  if (s->sock_fd >= 0) close(s->sock_fd);
+  if (s->aud_fd >= 0) close(s->aud_fd);
+  for (int i = 0; i < s->n_notifs; i++) {
+    if (s->notif_fds[i] >= 0) close(s->notif_fds[i]);
+  }
+  free(s);
+}
+
+typedef struct audit_pfd_slot {
+  kline_audit_session *sess;
+  int sock_idx;
+  int notif_base;
+  int old_n_notifs;
+} audit_pfd_slot;
+
+static void service_audit_slots(const struct pollfd *pfds, const audit_pfd_slot *slots, int n_slots) {
+  for (int k = 0; k < n_slots; k++) {
+    kline_audit_session *s = slots[k].sess;
+    if (!s) continue;
+    if (slots[k].sock_idx >= 0) {
+      short rev = pfds[slots[k].sock_idx].revents;
+      if (rev & POLLIN) {
+        drain_audit_sock(s->sock_fd, &s->sock_open, s->notif_fds, &s->n_notifs);
+      } else if (rev & (POLLHUP | POLLERR)) {
+        s->sock_open = 0;
+      }
+    }
+#if defined(SECCOMP_IOCTL_NOTIF_RECV) && defined(SECCOMP_IOCTL_NOTIF_SEND) && defined(SECCOMP_USER_NOTIF_FLAG_CONTINUE)
+    int w = 0;
+    for (int i = 0; i < s->n_notifs; i++) {
+      short rev = (i < slots[k].old_n_notifs) ? pfds[slots[k].notif_base + i].revents : 0;
+      if (rev & POLLIN) {
+        handle_seccomp_notif(s->notif_fds[i], s->aud_fd, &s->event_count);
+      }
+      if (rev & (POLLHUP | POLLERR)) {
+        close(s->notif_fds[i]);
+      } else {
+        s->notif_fds[w++] = s->notif_fds[i];
+      }
+    }
+    s->n_notifs = w;
+#endif
+  }
+}
+
+static size_t count_audit_pfds(kline_audit_session *fg_aud, kline_audit_session *const *bg_auds, int n_bg) {
+  size_t total = 0;
+  if (fg_aud) {
+    total += (size_t)(1 + fg_aud->n_notifs);
+  }
+  for (int i = 0; i < n_bg; i++) {
+    if (bg_auds[i] && bg_auds[i] != fg_aud) {
+      total += (size_t)(1 + bg_auds[i]->n_notifs);
+    }
+  }
+  return total;
+}
+
+static int append_audit_pfds(
+    struct pollfd *pfds,
+    nfds_t *nfds,
+    audit_pfd_slot *slots,
+    kline_audit_session *fg_aud,
+    kline_audit_session *const *bg_auds,
+    int n_bg) {
+  int n_slots = 0;
+  for (int pass = 0; pass < 2; pass++) {
+    int count = (pass == 0) ? (fg_aud ? 1 : 0) : n_bg;
+    for (int i = 0; i < count; i++) {
+      kline_audit_session *s = (pass == 0) ? fg_aud : bg_auds[i];
+      if (!s) continue;
+      if (pass == 1 && s == fg_aud) continue;
+      audit_pfd_slot *sl = &slots[n_slots++];
+      sl->sess = s;
+      sl->sock_idx = -1;
+      if (s->sock_open && s->sock_fd >= 0) {
+        sl->sock_idx = (int)(*nfds);
+        pfds[*nfds].fd = s->sock_fd;
+        pfds[*nfds].events = POLLIN;
+        pfds[*nfds].revents = 0;
+        (*nfds)++;
+      }
+      sl->notif_base = (int)(*nfds);
+      sl->old_n_notifs = s->n_notifs;
+      for (int j = 0; j < s->n_notifs; j++) {
+        pfds[*nfds].fd = s->notif_fds[j];
+        pfds[*nfds].events = POLLIN;
+        pfds[*nfds].revents = 0;
+        (*nfds)++;
+      }
+    }
+  }
+  return n_slots;
+}
+
+/*
+ * Wait for foreground job `pid` (supporting exit, signal termination, AND
+ * WIFSTOPPED via SIGTSTP/SIGSTOP) while simultaneously servicing `fg_aud` and
+ * any active background `bg_auds`.
+ *
+ * Returns:
+ *   0 = exited/signaled (*out_code = normalized exit code; fg_aud drained)
+ *   1 = stopped (*out_code = stop signal; fg_aud kept open for fg/bg)
+ *  -1 = error
+ */
+int kline_wait_job(
+    pid_t pid,
+    kline_audit_session *fg_aud,
+    kline_audit_session *const *bg_auds,
+    int n_bg_auds,
+    int *out_code) {
+  int local_sfd = -1;
+  sigset_t local_old_mask;
+  int local_blocked = 0;
+  int sfd = kline_sigchld_fd;
+
+  if (sfd < 0) {
+    sigset_t blk;
+    sigemptyset(&blk);
+    sigaddset(&blk, SIGCHLD);
+    if (sigprocmask(SIG_BLOCK, &blk, &local_old_mask) == 0) {
+      local_blocked = 1;
+      local_sfd = signalfd(-1, &blk, SFD_NONBLOCK | SFD_CLOEXEC);
+      sfd = local_sfd;
+    }
+  }
+
+  int result = -1;
+  int saved_errno = 0;
+
+  for (;;) {
+    /* Non-blocking check first so already-exited/stopped children never block. */
+    int st = kline_poll_job_pid(pid, out_code);
+    if (st == 1) {
+      if (fg_aud) kline_audit_session_drain(fg_aud);
+      result = 0;
+      break;
+    }
+    if (st == 2) {
+      result = 1;
+      break;
+    }
+    if (st < 0) {
+      saved_errno = errno;
+      result = -1;
+      break;
+    }
+
+    size_t max_pfds = 1 + count_audit_pfds(fg_aud, bg_auds, n_bg_auds);
+    size_t max_slots = (size_t)(1 + (n_bg_auds > 0 ? n_bg_auds : 0));
+
+    struct pollfd stack_pfds[128];
+    audit_pfd_slot stack_slots[16];
+    struct pollfd *pfds = (max_pfds <= 128) ? stack_pfds : calloc(max_pfds, sizeof(struct pollfd));
+    audit_pfd_slot *slots = (max_slots <= 16) ? stack_slots : calloc(max_slots, sizeof(audit_pfd_slot));
+    if (!pfds || !slots) {
+      if (pfds != stack_pfds) free(pfds);
+      if (slots != stack_slots) free(slots);
+      saved_errno = ENOMEM;
+      result = -1;
+      break;
+    }
+
+    nfds_t nfds = 0;
+    int sfd_idx = -1;
+    if (sfd >= 0) {
+      sfd_idx = (int)nfds;
+      pfds[nfds].fd = sfd;
+      pfds[nfds].events = POLLIN;
+      pfds[nfds].revents = 0;
+      nfds++;
+    }
+    int n_slots = append_audit_pfds(pfds, &nfds, slots, fg_aud, bg_auds, n_bg_auds);
+
+    int prc = poll(pfds, nfds, (sfd >= 0) ? -1 : 20);
+    if (prc < 0) {
+      int err = errno;
+      if (pfds != stack_pfds) free(pfds);
+      if (slots != stack_slots) free(slots);
+      if (err == EINTR) continue;
+      saved_errno = err;
+      result = -1;
+      break;
+    }
+
+    service_audit_slots(pfds, slots, n_slots);
+    if (sfd_idx >= 0 && (pfds[sfd_idx].revents & POLLIN)) {
+      drain_sigchld_fd_one(sfd);
+    }
+
+    if (pfds != stack_pfds) free(pfds);
+    if (slots != stack_slots) free(slots);
+  }
+
+  if (local_sfd >= 0) close(local_sfd);
+  if (local_blocked) (void)sigprocmask(SIG_SETMASK, &local_old_mask, NULL);
+  if (result < 0) errno = saved_errno;
+  return result;
+}
+
+/*
+ * Single-threaded poll loop for raw-termios REPL input:
+ * multiplexes STDIN_FILENO, kline_sigchld_fd, and all active background
+ * seccomp_unotify audit sessions without spawning any OS threads.
+ *
+ * Returns:
+ *   1 = bytes read into buf (*out_nread > 0)
+ *   0 = EOF on STDIN_FILENO (*out_nread == 0)
+ *   2 = SIGCHLD arrived (only when timeout_ms < 0)
+ *   3 = timeout expired (only when timeout_ms >= 0)
+ *  -1 = error
+ */
+int kline_term_poll_read(
+    int timeout_ms,
+    kline_audit_session *const *audits,
+    int n_audits,
+    unsigned char *buf,
+    int buf_cap,
+    int *out_nread) {
+  *out_nread = 0;
+
+  for (;;) {
+    size_t max_pfds = 2 + count_audit_pfds(NULL, audits, n_audits);
+    size_t max_slots = (size_t)(n_audits > 0 ? n_audits : 1);
+
+    struct pollfd stack_pfds[128];
+    audit_pfd_slot stack_slots[16];
+    struct pollfd *pfds = (max_pfds <= 128) ? stack_pfds : calloc(max_pfds, sizeof(struct pollfd));
+    audit_pfd_slot *slots = (max_slots <= 16) ? stack_slots : calloc(max_slots, sizeof(audit_pfd_slot));
+    if (!pfds || !slots) {
+      if (pfds != stack_pfds) free(pfds);
+      if (slots != stack_slots) free(slots);
+      errno = ENOMEM;
+      return -1;
+    }
+
+    nfds_t nfds = 0;
+    pfds[nfds].fd = STDIN_FILENO;
+    pfds[nfds].events = POLLIN;
+    pfds[nfds].revents = 0;
+    nfds++;
+
+    int sfd_idx = -1;
+    if (timeout_ms < 0 && kline_sigchld_fd >= 0) {
+      sfd_idx = (int)nfds;
+      pfds[nfds].fd = kline_sigchld_fd;
+      pfds[nfds].events = POLLIN;
+      pfds[nfds].revents = 0;
+      nfds++;
+    }
+
+    int n_slots = append_audit_pfds(pfds, &nfds, slots, NULL, audits, n_audits);
+
+    int prc = poll(pfds, nfds, timeout_ms);
+    if (prc < 0) {
+      int err = errno;
+      if (pfds != stack_pfds) free(pfds);
+      if (slots != stack_slots) free(slots);
+      if (err == EINTR) continue;
+      errno = err;
+      return -1;
+    }
+    if (prc == 0) {
+      if (pfds != stack_pfds) free(pfds);
+      if (slots != stack_slots) free(slots);
+      return 3;
+    }
+
+    service_audit_slots(pfds, slots, n_slots);
+
+    short stdin_rev = pfds[0].revents;
+    short sfd_rev = (sfd_idx >= 0) ? pfds[sfd_idx].revents : 0;
+
+    if (pfds != stack_pfds) free(pfds);
+    if (slots != stack_slots) free(slots);
+
+    if (sfd_rev & POLLIN) {
+      drain_sigchld_fd_one(kline_sigchld_fd);
+      return 2;
+    }
+
+    if (stdin_rev & (POLLIN | POLLHUP | POLLERR)) {
+      ssize_t r;
+      do {
+        r = read(STDIN_FILENO, buf, (size_t)buf_cap);
+      } while (r < 0 && errno == EINTR);
+      if (r < 0) return -1;
+      if (r == 0) {
+        *out_nread = 0;
+        return 0;
+      }
+      *out_nread = (int)r;
+      return 1;
+    }
+    /* Otherwise only background audit notifications fired; continue polling! */
+  }
 }

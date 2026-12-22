@@ -1,4 +1,4 @@
--- | Interactive Linux sandbox & supervision shell (Phase 1 REPL) for @kline@.
+-- | Interactive Linux sandbox & supervision shell for @kline@.
 --
 -- Architecture:
 --
@@ -8,15 +8,18 @@
 -- * When a scope is active, @cd@/@fs.cd@, @env.set@/@env.unset@, @umask@, and
 --   @let@ append to the top scope frame (surviving @env.clear@ and working
 --   inside @ns.pivot_root@) and automatically revert on @scope pop@.
--- * Every command runs in a forked foreground child with proper @setpgid@ /
---   @tcsetpgrp@ handoff before any @ns.unshare@ / @execve@, while the parent
---   shell remains alive and un-sandboxed.
--- * Built-in @:plan@, @:audit@ (@seccomp_unotify@), @:load@, @scope from-entry@
---   (extracting sandbox prefixes from multi-entry @.kl@ recipes or plan modules),
---   @scope scratch@, and lossless @:export [--snapshot|--replay]@.
+-- * Every command runs in a forked job with proper @setpgid@ / @tcsetpgrp@
+--   handoff, @Ctrl-Z@ / @jobs@ / @fg@ / @bg@ / @&@ POSIX job control, and
+--   resumable @seccomp_unotify@ auditing while the parent shell stays alive.
+-- * On interactive TTYs, uses the zero-dep raw-termios line editor
+--   ('Kline.Repl.LineEdit') with persistent history, @Ctrl-R@ search,
+--   kind-aware Tab completion, and live inline typestate previews
+--   ('Kline.Repl.Complete').
 module Kline.Repl
   ( ReplBinding (..)
   , ScopeFrame (..)
+  , JobStatus (..)
+  , JobEntry (..)
   , ReplConfig (..)
   , ExportMode (..)
   , ReplStepResult (..)
@@ -28,6 +31,8 @@ module Kline.Repl
   , formatPrompt
   , summarizeScopeTags
   , extractSetupPrefix
+  , stripTrailingBg
+  , reapJobs
   , renderExportScript
   , replEvalLine
   , runRepl
@@ -36,7 +41,8 @@ module Kline.Repl
 import Control.Exception (IOException, bracket, try)
 import Control.Monad (forM_, unless, void, when)
 import Data.Char (isSpace)
-import Data.IORef (newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Data.List (sortOn)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
@@ -54,23 +60,33 @@ import System.Directory
   , setCurrentDirectory
   )
 import System.FilePath (normalise, (</>))
-import System.IO (hFlush, hIsEOF, stderr, stdin, stdout)
+import System.IO (hIsEOF, stderr, stdin)
 import System.IO.Error (isAlreadyExistsError)
 import System.Posix.Directory qualified as PosixDir
 import System.Posix.Env (setEnv, unsetEnv)
 import System.Posix.Files (setFileCreationMask)
 import System.Posix.Process (getProcessID)
+import System.Posix.Types (ProcessID)
 
 import Kline.Algebra (KlineOpen (..), KlineTerm (..), lit, litList)
 import Kline.Backend.Plan (Plan, renderPlan)
 import Kline.Backend.Posix
   ( AuditEvent (..)
+  , AuditSession
+  , JobWaitStatus (..)
+  , SavedTermios
+  , auditSessionClose
+  , auditSessionReadEvents
   , evalPosixList
   , evalPosixVal
-  , runPosixAuditedForeground
-  , runPosixForeground
+  , pollJobPid
+  , resumePosixJobBg
+  , resumePosixJobFg
+  , spawnPosixJob
+  , termiosFree
   , ttyInitShell
   , ttyRestoreShell
+  , waitPosixJob
   )
 import Kline.Cont (Closed)
 import Kline.Frontend.AST (Script (..), Stmt (..))
@@ -110,6 +126,16 @@ import Kline.Frontend.Meta (Meta)
 import Kline.Frontend.Parser (parseScript)
 import Kline.Frontend.Span (Diag, Located (..), Pos (..), Span (..), formatDiag)
 import Kline.Hooks (loadModuleFile, loadScriptFile)
+import Kline.Repl.Complete (completeAt, computeLiveHint)
+import Kline.Repl.LineEdit
+  ( History
+  , LineEditHooks (..)
+  , ReadLineOutcome (..)
+  , appendHistory
+  , emptyHistory
+  , loadHistory
+  , readLineRaw
+  )
 import Kline.Types (LandlockRule (..), NsKind (..), SeccompSpec (..))
 
 -- | One host-level @let@ binding, preserving both its original AST RHS (for
@@ -153,6 +179,22 @@ data ReplStepResult
   = ReplContinue !ReplState
   | ReplExit !Int !ReplState
 
+-- | Lifecycle status of a background or stopped REPL job.
+data JobStatus
+  = StatusRunning
+  | StatusStopped !Int -- ^ Stop signal (e.g. @SIGTSTP@ = 20)
+  deriving (Eq, Show)
+
+-- | One active background or stopped job tracked by the REPL job table.
+data JobEntry = JobEntry
+  { jeId      :: !Int
+  , jePid     :: !ProcessID
+  , jeCmdText :: !Text
+  , jeStatus  :: !JobStatus
+  , jeAudit   :: !(Maybe AuditSession)
+  , jeTermios :: !(Maybe SavedTermios)
+  }
+
 -- | Live interactive session state.
 data ReplState = ReplState
   { rsHostEnv       :: !(Map Text ReplBinding)
@@ -161,6 +203,8 @@ data ReplState = ReplState
   , rsHostMeta      :: !Meta
   , rsLoadedModule  :: !(Maybe (FilePath, CheckedModule))
   , rsScopes        :: ![ScopeFrame]      -- ^ Head = innermost (top) active scope
+  , rsJobs          :: ![JobEntry]        -- ^ Head = most recently launched/stopped job
+  , rsNextJobId     :: !Int
   , rsLastCmd       :: !(Maybe CheckedClosed)
   , rsLastRc        :: !Int
   , rsIsTty         :: !Bool
@@ -180,6 +224,8 @@ initReplState isTty cfg =
         , rsHostMeta      = baseMeta
         , rsLoadedModule  = rcInitialModule cfg
         , rsScopes        = []
+        , rsJobs          = []
+        , rsNextJobId     = 1
         , rsLastCmd       = Nothing
         , rsLastRc        = 0
         , rsIsTty         = isTty
@@ -191,11 +237,18 @@ initReplState isTty cfg =
          let frame = mkScopeFrameFromOps nm ops (currentCheckEnv st0) []
          in st0 { rsScopes = [frame], rsNextScopeNum = 2 }
 
--- | Remove all temporary host directories allocated by @scope scratch@.
+-- | Remove all temporary host directories allocated by @scope scratch@ and
+-- close any remaining background 'AuditSession' / 'SavedTermios' handles.
 cleanupReplState :: ReplState -> IO ()
-cleanupReplState st =
+cleanupReplState st = do
   forM_ (concatMap sfScratchDirs (rsScopes st)) $ \d ->
     void (try @IOException (removeDirectoryRecursive d))
+  forM_ (rsJobs st) $ \j -> do
+    maybe (pure ()) auditSessionClose (jeAudit j)
+    maybe (pure ()) termiosFree (jeTermios j)
+
+activeAuditSessions :: ReplState -> [AuditSession]
+activeAuditSessions st = [a | j <- rsJobs st, Just a <- [jeAudit j]]
 
 hostCheckEnv :: ReplState -> CheckEnv
 hostCheckEnv st = initialEnv
@@ -391,12 +444,13 @@ formatPrompt st homeDir hostCwd =
          in rcTag <> "kline[" <> badge <> "]:" <> shortCwd <> "> "
 
 -- ---------------------------------------------------------------------------
--- Main REPL loop & multiline brace reader
+-- Main REPL loop & raw-termios / piped input reader
 
 runRepl :: ReplConfig -> IO Int
 runRepl cfg =
   bracket ttyInitShell (\_ -> ttyRestoreShell) $ \isTty -> do
     stRef <- newIORef (initReplState isTty cfg)
+    hist0 <- if isTty then loadHistory else pure emptyHistory
     bracket (pure stRef) (\r -> readIORef r >>= cleanupReplState) $ \_ -> do
       homeDir <- either (const "") id <$> try @IOException getHomeDirectory
       case rcBanner cfg of
@@ -404,33 +458,75 @@ runRepl cfg =
         _              -> pure ()
       when (isTty && maybe True (const False) (rcBanner cfg)) $
         TIO.putStrLn "kline interactive sandbox shell (:help for commands, :quit or Ctrl-D to exit)"
-      loop homeDir stRef
+      loop homeDir stRef hist0
   where
-    loop homeDir stRef = do
-      st <- readIORef stRef
+    loop :: FilePath -> IORef ReplState -> History -> IO Int
+    loop homeDir stRef hist = do
+      st0 <- readIORef stRef
+      (st, notices) <- reapJobs st0
+      writeIORef stRef st
+      forM_ notices TIO.putStrLn
       cwdPath <- either (const ".") id <$> try @IOException getCurrentDirectory
-      when (rsIsTty st) $ do
-        TIO.putStr (formatPrompt st homeDir cwdPath)
-        hFlush stdout
-      mInput <- readLogicalInput (rsIsTty st)
+      mInput <-
+        if rsIsTty st
+          then readLogicalRaw homeDir cwdPath stRef hist
+          else readLogicalPiped
       case mInput of
         Nothing -> do
-          when (rsIsTty st) (TIO.putStrLn "")
-          pure (rsLastRc st)
+          stEnd <- readIORef stRef
+          pure (rsLastRc stEnd)
         Just raw -> do
-          res <- replEvalLine st raw
+          hist' <- if rsIsTty st then appendHistory raw hist else pure hist
+          stNow <- readIORef stRef
+          res <- replEvalLine stNow raw
           case res of
             ReplContinue st' -> do
               writeIORef stRef st'
-              loop homeDir stRef
+              loop homeDir stRef hist'
             ReplExit code st' -> do
               writeIORef stRef st'
               pure code
 
--- | Read one logical REPL entry, continuing across lines while @{ ... }@ braces
--- remain unclosed (ignoring braces inside quotes and @#@ comments).
-readLogicalInput :: Bool -> IO (Maybe Text)
-readLogicalInput isTty = do
+    readLogicalRaw :: FilePath -> FilePath -> IORef ReplState -> History -> IO (Maybe Text)
+    readLogicalRaw homeDir cwdPath stRef hist = go []
+      where
+        go acc = do
+          st <- readIORef stRef
+          let priorTxt = T.intercalate "\n" (reverse acc)
+              promptTxt = if null acc then formatPrompt st homeDir cwdPath else "... "
+              hooks = LineEditHooks
+                { lehComplete = \buf cur -> do
+                    stCur <- readIORef stRef
+                    completeAt (currentCheckEnv stCur) (snd <$> rsLoadedModule stCur) (map jeId (rsJobs stCur)) cwdPath buf cur
+                , lehHint = \buf -> computeLiveHint (currentCheckEnv st) priorTxt buf
+                , lehGetAuditSessions = activeAuditSessions <$> readIORef stRef
+                , lehOnSigChld = do
+                    stCur <- readIORef stRef
+                    (stNext, notices) <- reapJobs stCur
+                    writeIORef stRef stNext
+                    pure notices
+                }
+          outcome <- readLineRaw hooks hist promptTxt
+          case outcome of
+            LineEOF ->
+              if null acc
+                then pure Nothing
+                else pure (Just (T.unlines (reverse acc)))
+            LineCancelled ->
+              if null acc
+                then pure (Just "")
+                else go []
+            LineEntered ln ->
+              let acc' = ln : acc
+                  combined = T.unlines (reverse acc')
+              in if braceBalance combined <= 0
+                   then pure (Just combined)
+                   else go acc'
+
+-- | Plain line reader for non-TTY (piped) input, continuing across lines while
+-- @{ ... }@ braces or triple-quoted strings remain unclosed.
+readLogicalPiped :: IO (Maybe Text)
+readLogicalPiped = do
   eof <- hIsEOF stdin
   if eof
     then pure Nothing
@@ -445,9 +541,6 @@ readLogicalInput isTty = do
           if eof
             then pure (Just (T.unlines (reverse acc)))
             else do
-              when isTty $ do
-                TIO.putStr "... "
-                hFlush stdout
               ln <- TIO.getLine
               let acc' = ln : acc
                   combined = T.unlines (reverse acc')
@@ -514,6 +607,12 @@ replEvalLine st rawInput =
          then handleExport st (T.strip (T.drop 7 trimmed))
        else if "scope" `isCmdWord` trimmed
          then handleScope st (T.strip (T.drop 5 trimmed))
+       else if "jobs" `isCmdWord` trimmed && not (T.isInfixOf "|" trimmed) && not (T.isInfixOf ";" trimmed)
+         then handleJobs st
+       else if "fg" `isCmdWord` trimmed && not (T.isInfixOf "|" trimmed) && not (T.isInfixOf ";" trimmed)
+         then handleFg st (T.strip (T.drop 2 trimmed))
+       else if "bg" `isCmdWord` trimmed && not (T.isInfixOf "|" trimmed) && not (T.isInfixOf ";" trimmed)
+         then handleBg st (T.strip (T.drop 2 trimmed))
        else if "exit" `isCmdWord` trimmed && not (T.isInfixOf "|" trimmed) && not (T.isInfixOf ";" trimmed)
          then handleReplExit st (T.strip (T.drop 4 trimmed))
        else handleKlineInput st trimmed
@@ -868,20 +967,237 @@ printEntries st = case rsLoadedModule st of
       then TIO.putStrLn "  default"
       else forM_ (Map.keys (cmEntries cm)) (\e -> TIO.putStrLn ("  " <> e))
 
+-- ---------------------------------------------------------------------------
+-- Job control: trailing &, reaping, jobs / fg / bg, and resumable :audit
+
+-- | Detect and strip a single unquoted trailing @&@ background marker.
+stripTrailingBg :: Text -> (Text, Bool)
+stripTrailingBg raw =
+  let stripped = stripOuterComment (T.stripEnd raw)
+  in case T.stripSuffix "&" stripped of
+       Just pre | not (T.null (T.strip pre)) && not (T.isSuffixOf "&" pre) ->
+         (T.stripEnd pre, True)
+       _ -> (raw, False)
+  where
+    stripOuterComment t = T.stripEnd (T.pack (go False False (T.unpack t)))
+    go _ _ [] = []
+    go True esc (c : cs)
+      | esc       = c : go True False cs
+      | c == '\\' = c : go True True cs
+      | c == '"'  = c : go False False cs
+      | otherwise = c : go True False cs
+    go False _ (c : cs) = case c of
+      '"'  -> c : go True False cs
+      '\'' -> c : takeSingle cs
+      '#'  -> []
+      _    -> c : go False False cs
+    takeSingle [] = []
+    takeSingle ('\'' : cs) = '\'' : go False False cs
+    takeSingle (c : cs)    = c : takeSingle cs
+
+formatAuditSummary :: Int -> [AuditEvent] -> [Text]
+formatAuditSummary rc events =
+  if null events
+    then ["[audit] exit=" <> T.pack (show rc) <> ", 0 kernel denials captured"]
+    else
+      ("[audit] exit=" <> T.pack (show rc) <> ", " <> T.pack (show (length events)) <> " kernel denial(s):")
+        : map formatOne events
+  where
+    formatOne (AuditSeccomp sname nr comm) =
+      "  seccomp(" <> comm <> "): " <> sname <> " (#" <> T.pack (show nr) <> ")"
+    formatOne (AuditNetConnect comm mAddr) =
+      "  net:none(" <> comm <> "): connect " <> fromMaybe "<addr>" mAddr
+
+-- | Reap any background/stopped jobs tracked in 'rsJobs' (never calling
+-- @waitpid(-1)@ so unrelated children of an embedder are never stolen).
+reapJobs :: ReplState -> IO (ReplState, [Text])
+reapJobs st = do
+  (revKept, revNotices) <- go (rsJobs st) [] []
+  pure (st { rsJobs = reverse revKept }, concat (reverse revNotices))
+  where
+    go [] kept notices = pure (kept, notices)
+    go (j : js) kept notices = do
+      mSt <- pollJobPid (jePid j)
+      case mSt of
+        Nothing -> go js (j : kept) notices
+        Just (JobStopped sig) ->
+          let j' = j { jeStatus = StatusStopped sig }
+              msg = ["[" <> T.pack (show (jeId j)) <> "]+ Stopped (sig " <> T.pack (show sig) <> ")  " <> jeCmdText j]
+          in go js (j' : kept) (msg : notices)
+        Just (JobExited rc) -> do
+          auditLs <- case jeAudit j of
+            Nothing -> pure []
+            Just aud -> do
+              evs <- auditSessionReadEvents aud
+              auditSessionClose aud
+              pure (formatAuditSummary rc evs)
+          maybe (pure ()) termiosFree (jeTermios j)
+          let doneLine =
+                "[" <> T.pack (show (jeId j)) <> "]+ Done (" <> T.pack (show rc) <> ")  " <> jeCmdText j
+          go js kept ((doneLine : auditLs) : notices)
+
+runJob :: ReplState -> Bool -> Bool -> Text -> CheckedClosed -> IO ReplStepResult
+runJob st isBg isAudited cmdLabel cmd = do
+  let bgAuds = activeAuditSessions st
+  (pid, mAud) <- spawnPosixJob (rsIsTty st) (not isBg) isAudited bgAuds [] (composeForRun st cmd)
+  if isBg
+    then do
+      let jid = rsNextJobId st
+          job = JobEntry
+            { jeId      = jid
+            , jePid     = pid
+            , jeCmdText = cmdLabel
+            , jeStatus  = StatusRunning
+            , jeAudit   = mAud
+            , jeTermios = Nothing
+            }
+          audTag = if isAudited then " [audit]" else ""
+      TIO.putStrLn ("[" <> T.pack (show jid) <> "] " <> T.pack (show pid) <> audTag)
+      pure (ReplContinue (setLastRc 0 st
+        { rsJobs      = job : rsJobs st
+        , rsNextJobId = jid + 1
+        , rsLastCmd   = Just cmd
+        }))
+    else do
+      (waitSt, mTerm) <- waitPosixJob (rsIsTty st) pid mAud bgAuds
+      case waitSt of
+        JobExited rc -> do
+          maybe (pure ()) termiosFree mTerm
+          case mAud of
+            Nothing -> pure ()
+            Just aud -> do
+              evs <- auditSessionReadEvents aud
+              auditSessionClose aud
+              forM_ (formatAuditSummary rc evs) TIO.putStrLn
+          pure (ReplContinue (setLastRc rc st { rsLastCmd = Just cmd }))
+        JobStopped sig -> do
+          let jid = rsNextJobId st
+              job = JobEntry
+                { jeId      = jid
+                , jePid     = pid
+                , jeCmdText = cmdLabel
+                , jeStatus  = StatusStopped sig
+                , jeAudit   = mAud
+                , jeTermios = mTerm
+                }
+              audTag = if isAudited then " [audit]" else ""
+          TIO.putStrLn ("\n[" <> T.pack (show jid) <> "]+ Stopped  " <> cmdLabel <> audTag)
+          pure (ReplContinue (setLastRc (128 + sig) st
+            { rsJobs      = job : rsJobs st
+            , rsNextJobId = jid + 1
+            , rsLastCmd   = Just cmd
+            }))
+
+parseJobSpec :: Text -> Either Text (Maybe Int)
+parseJobSpec raw
+  | T.null (T.strip raw) = Right Nothing
+  | otherwise =
+      let s = fromMaybe (T.strip raw) (T.stripPrefix "%" (T.strip raw))
+      in case reads (T.unpack s) of
+           [(n, "")] | n >= 1 -> Right (Just n)
+           _ -> Left ("invalid job spec: '" <> raw <> "' (expected %<id>)")
+
+pickJob :: Maybe Int -> Bool -> [JobEntry] -> Maybe (JobEntry, [JobEntry])
+pickJob (Just jid) _ js = extract (\j -> jeId j == jid) js
+pickJob Nothing preferStopped js =
+  if preferStopped
+    then case extract isStopped js of
+           Just hit -> Just hit
+           Nothing  -> extract (const True) js
+    else extract (const True) js
+  where
+    isStopped j = case jeStatus j of StatusStopped _ -> True; StatusRunning -> False
+
+extract :: (a -> Bool) -> [a] -> Maybe (a, [a])
+extract _ [] = Nothing
+extract p (x : xs)
+  | p x       = Just (x, xs)
+  | otherwise = fmap (\(hit, rest) -> (hit, x : rest)) (extract p xs)
+
+handleJobs :: ReplState -> IO ReplStepResult
+handleJobs st0 = do
+  (st, notices) <- reapJobs st0
+  forM_ notices TIO.putStrLn
+  if null (rsJobs st)
+    then TIO.putStrLn "(no active jobs)"
+    else forM_ (sortOn jeId (rsJobs st)) $ \j -> do
+      let stTxt = case jeStatus j of
+            StatusRunning     -> "Running"
+            StatusStopped sig -> "Stopped (sig " <> T.pack (show sig) <> ")"
+          audTxt = case jeAudit j of Just _ -> " [audit]"; Nothing -> ""
+      TIO.putStrLn $
+        "[" <> T.pack (show (jeId j)) <> "] " <> stTxt
+          <> "  " <> jeCmdText j
+          <> " (pid " <> T.pack (show (jePid j)) <> ")" <> audTxt
+  pure (ReplContinue (setLastRc 0 st))
+
+handleFg :: ReplState -> Text -> IO ReplStepResult
+handleFg st0 arg = do
+  (st, notices) <- reapJobs st0
+  forM_ notices TIO.putStrLn
+  case parseJobSpec arg of
+    Left err -> do
+      TIO.hPutStrLn stderr ("kline: fg: " <> err)
+      pure (ReplContinue (setLastRc 2 st))
+    Right mId ->
+      case pickJob mId True (rsJobs st) of
+        Nothing -> do
+          TIO.hPutStrLn stderr "kline: fg: no matching job"
+          pure (ReplContinue (setLastRc 1 st))
+        Just (j, restJobs) -> do
+          let bgAuds = [a | r <- restJobs, Just a <- [jeAudit r]]
+          TIO.putStrLn (jeCmdText j)
+          (waitSt, mNewTerm) <- resumePosixJobFg (rsIsTty st) (jePid j) (jeTermios j) (jeAudit j) bgAuds
+          maybe (pure ()) termiosFree (jeTermios j)
+          case waitSt of
+            JobExited rc -> do
+              maybe (pure ()) termiosFree mNewTerm
+              case jeAudit j of
+                Nothing -> pure ()
+                Just aud -> do
+                  evs <- auditSessionReadEvents aud
+                  auditSessionClose aud
+                  forM_ (formatAuditSummary rc evs) TIO.putStrLn
+              pure (ReplContinue (setLastRc rc st { rsJobs = restJobs }))
+            JobStopped sig -> do
+              let j' = j { jeStatus = StatusStopped sig, jeTermios = mNewTerm }
+              TIO.putStrLn ("\n[" <> T.pack (show (jeId j)) <> "]+ Stopped  " <> jeCmdText j)
+              pure (ReplContinue (setLastRc (128 + sig) st { rsJobs = j' : restJobs }))
+
+handleBg :: ReplState -> Text -> IO ReplStepResult
+handleBg st0 arg = do
+  (st, notices) <- reapJobs st0
+  forM_ notices TIO.putStrLn
+  case parseJobSpec arg of
+    Left err -> do
+      TIO.hPutStrLn stderr ("kline: bg: " <> err)
+      pure (ReplContinue (setLastRc 2 st))
+    Right mId ->
+      case pickJob mId True (rsJobs st) of
+        Nothing -> do
+          TIO.hPutStrLn stderr "kline: bg: no matching job"
+          pure (ReplContinue (setLastRc 1 st))
+        Just (j, restJobs) -> do
+          maybe (pure ()) termiosFree (jeTermios j)
+          resumePosixJobBg (jePid j)
+          let j' = j { jeStatus = StatusRunning, jeTermios = Nothing }
+          TIO.putStrLn ("[" <> T.pack (show (jeId j)) <> "]+ " <> jeCmdText j <> " &")
+          pure (ReplContinue (setLastRc 0 st { rsJobs = j' : restJobs }))
+
 handleRunEntry :: ReplState -> Text -> IO ReplStepResult
 handleRunEntry st arg = case rsLoadedModule st of
   Nothing -> do
     TIO.hPutStrLn stderr "kline: no module loaded (use :load <file.kl>)"
     pure (ReplContinue (setLastRc 1 st))
   Just (_, cm) -> do
-    let mEntry = if T.null arg then Nothing else Just arg
+    let (cleanArg, isBg) = stripTrailingBg arg
+        mEntry = if T.null cleanArg then Nothing else Just cleanArg
     case selectEntry mEntry cm of
       Left err -> do
         TIO.hPutStrLn stderr ("kline: " <> err)
         pure (ReplContinue (setLastRc 100 st))
-      Right cmd -> do
-        rc <- runPosixForeground (rsIsTty st) [] (composeForRun st cmd)
-        pure (ReplContinue (setLastRc rc st { rsLastCmd = Just cmd }))
+      Right cmd ->
+        runJob st isBg False (":run " <> fromMaybe "default" mEntry) cmd
 
 handlePlan :: ReplState -> Text -> IO ReplStepResult
 handlePlan st arg
@@ -901,25 +1217,16 @@ handlePlan st arg
 handleAudit :: ReplState -> Text -> IO ReplStepResult
 handleAudit st arg
   | T.null arg = do
-      TIO.hPutStrLn stderr "kline: usage: :audit <command>"
+      TIO.hPutStrLn stderr "kline: usage: :audit <command> [&]"
       pure (ReplContinue (setLastRc 2 st))
   | otherwise =
-      case compileReplCmd st arg of
-        Left d -> do
-          TIO.hPutStrLn stderr (formatDiag d)
-          pure (ReplContinue (setLastRc 100 st))
-        Right cmd -> do
-          (rc, events) <- runPosixAuditedForeground (rsIsTty st) [] (composeForRun st cmd)
-          if null events
-            then TIO.putStrLn ("[audit] exit=" <> T.pack (show rc) <> ", 0 kernel denials captured")
-            else do
-              TIO.putStrLn ("[audit] exit=" <> T.pack (show rc) <> ", " <> T.pack (show (length events)) <> " kernel denial(s):")
-              forM_ events $ \ev -> case ev of
-                AuditSeccomp sname nr comm ->
-                  TIO.putStrLn ("  seccomp(" <> comm <> "): " <> sname <> " (#" <> T.pack (show nr) <> ")")
-                AuditNetConnect comm mAddr ->
-                  TIO.putStrLn ("  net:none(" <> comm <> "): connect " <> fromMaybe "<addr>" mAddr)
-          pure (ReplContinue (setLastRc rc st { rsLastCmd = Just cmd }))
+      let (cleanCmd, isBg) = stripTrailingBg arg
+      in case compileReplCmd st cleanCmd of
+           Left d -> do
+             TIO.hPutStrLn stderr (formatDiag d)
+             pure (ReplContinue (setLastRc 100 st))
+           Right cmd ->
+             runJob st isBg True (":audit " <> cleanCmd) cmd
 
 handleExport :: ReplState -> Text -> IO ReplStepResult
 handleExport st arg =
@@ -993,8 +1300,9 @@ renderExportScript mode st =
 -- Normal kline statement / command execution (transactional when scoped!)
 
 handleKlineInput :: ReplState -> Text -> IO ReplStepResult
-handleKlineInput st input =
-  case parseScript "<repl>" input of
+handleKlineInput st rawInput =
+  let (input, isBg) = stripTrailingBg rawInput
+  in case parseScript "<repl>" input of
     Left d -> do
       TIO.hPutStrLn stderr (formatDiag d)
       pure (ReplContinue (setLastRc 100 st))
@@ -1006,9 +1314,9 @@ handleKlineInput st input =
           pure (ReplContinue st { rsHostDefs = Map.insert name body (rsHostDefs st) })
         [Located _ (StmtMeta fields)] ->
           pure (ReplContinue st { rsHostMeta = Map.union (fmap locVal fields) (rsHostMeta st) })
-        _ | all isReversibleStateStmt stmts ->
+        _ | not isBg && all isReversibleStateStmt stmts ->
               handleStateStmts st stmts
-          | all isPrefixOnlyStmt stmts -> do
+          | not isBg && all isPrefixOnlyStmt stmts -> do
               let kw = firstPrefixOnlyName stmts
               TIO.hPutStrLn stderr
                 ("kline: '" <> kw <> "' is an irreversible process transition; wrap it in 'scope push <name> { ... }' (or follow it with a command to run in a child)")
@@ -1019,9 +1327,8 @@ handleKlineInput st input =
                    Left d -> do
                      TIO.hPutStrLn stderr (formatDiag d)
                      pure (ReplContinue (setLastRc 100 st))
-                   Right cmd -> do
-                     rc <- runPosixForeground (rsIsTty st) [] (composeForRun st cmd)
-                     pure (ReplContinue (setLastRc rc st { rsLastCmd = Just cmd }))
+                   Right cmd ->
+                     runJob st isBg False input cmd
 
 compileReplCmd :: ReplState -> Text -> Either Diag CheckedClosed
 compileReplCmd st src = do
@@ -1235,15 +1542,22 @@ printReplHelp = mapM_ TIO.putStrLn
   , "    scope from-entry [--full] <f> [e]  Push sandbox prefix of a recipe/plan.kl entry"
   , "    scope scratch <mountpoint> [name]  Allocate persistent host temp dir bound to <mountpoint>"
   , ""
+  , "  Job control & line editing:"
+  , "    <cmd> &                            Launch command (or :audit <cmd> &) in background"
+  , "    jobs                               List active/stopped jobs (reaping finished ones)"
+  , "    fg [%id]                           Resume stopped/background job in foreground"
+  , "    bg [%id]                           Resume stopped job in background (drains :audit)"
+  , "    Tab / Ctrl-R / Ctrl-Z              Kind-aware completion, reverse history search, suspend"
+  , ""
   , "  Inspection, auditing & export:"
   , "    :load <file.kl>                    Load a .kl module/recipe (meta + entries)"
   , "    :entries                           List named entries in the loaded module"
-  , "    :run [entry]                       Run a loaded module entry under active scopes"
+  , "    :run [entry] [&]                   Run a loaded module entry under active scopes"
   , "    :plan [cmd]                        Render exact composed Plan without executing"
-  , "    :audit <cmd>                       Run under seccomp_unotify and report kernel denials"
+  , "    :audit <cmd> [&]                   Run under seccomp_unotify and report kernel denials"
   , "    :export [--snapshot|--replay] [f]  Emit self-contained round-trippable .kl script"
   , "    :vars                              List host & scope $scalar/@list bindings"
-  , "    :quit | :q | exit [code]           Clean up scratch dirs and exit"
+  , "    :quit | :q | exit [code]           Clean up scratch dirs, close audit handles, and exit"
   ]
 
 -- ---------------------------------------------------------------------------

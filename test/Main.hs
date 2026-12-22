@@ -4,7 +4,7 @@ import Control.Monad (when)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
-import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getCurrentDirectory, removeDirectoryRecursive, setCurrentDirectory)
+import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, getCurrentDirectory, removeDirectoryRecursive, setCurrentDirectory)
 import System.Exit (ExitCode (..), exitWith)
 import System.FilePath ((</>))
 import System.IO (hFlush, hPutStrLn, stderr, stdout)
@@ -15,9 +15,29 @@ import System.Process (readProcessWithExitCode)
 import System.Posix.Types (Fd (..))
 import Kline
 import Kline.Backend.Plan (renderModulePlan, renderPlan)
-import Kline.Backend.Posix (AuditEvent (..), runPosix, runPosixAudited)
+import Kline.Backend.Posix
+  ( AuditEvent (..)
+  , JobWaitStatus (..)
+  , auditSessionClose
+  , auditSessionReadEvents
+  , pollJobPid
+  , resumePosixJobBg
+  , resumePosixJobFg
+  , runPosix
+  , runPosixAudited
+  , spawnPosixJob
+  , waitPosixJob
+  )
 import Kline.Backend.Sim (MockOS (..), SimMount (..), defaultMockOS, runSim)
-import Kline.Frontend.Check (CheckedModule (..), checkModule, checkScript, selectEntry)
+import Kline.Frontend.Check
+  ( CheckEnv (..)
+  , CheckedModule (..)
+  , VarKind (..)
+  , checkModule
+  , checkScript
+  , initialEnv
+  , selectEntry
+  )
 import Kline.Frontend.Lower (lowerScript)
 import Kline.Frontend.Meta (MetaVal (..), renderMetaJson, renderMetaKV)
 import Kline.Frontend.Parser (parseScript)
@@ -42,7 +62,36 @@ import Kline.Repl
   , initReplState
   , renderExportScript
   , replEvalLine
+  , stripTrailingBg
   , summarizeScopeTags
+  )
+import Kline.Repl.Complete
+  ( CompletionResult (..)
+  , LiveHint (..)
+  , completePure
+  , computeLiveHint
+  , longestCommonPrefix
+  )
+import Kline.Repl.LineEdit
+  ( decodeHistoryLine
+  , ebBackspace
+  , ebCursor
+  , ebDelete
+  , ebEnd
+  , ebHome
+  , ebInsert
+  , ebInsertText
+  , ebKillToEnd
+  , ebKillToStart
+  , ebKillWordBack
+  , ebLeft
+  , ebRight
+  , ebText
+  , ebWordLeft
+  , ebWordRight
+  , emptyEditBuf
+  , encodeHistoryLine
+  , searchHistoryReverse
   )
 
 -- ---------------------------------------------------------------------------
@@ -1908,6 +1957,212 @@ testPipeSugarAndRepl = do
   pure [rPipeSim, rBareBraceFail, rPipePosix, rTransEnv, rTransPiv, rSecPrompt, rScratch, rFromEntryExport, rCliRepl, rReplPolish]
 
 -- ---------------------------------------------------------------------------
+-- 19. Phase 2: LineEdit, Kind-Aware Completion, Live Typestate & Job Control
+
+testPhase2Repl :: IO [TestResult]
+testPhase2Repl = do
+  p <- getProcessID
+  let tmp = "/tmp/kline-phase2-" <> show p
+  createDirectoryIfMissing True tmp
+
+  -- 1. Pure EditBuf zipper ops & history encoding/reverse-search
+  let b0 = ebInsertText "alpha beta gamma" emptyEditBuf
+      b1 = ebKillWordBack (ebWordLeft b0)               -- "alpha gamma" with cursor before "gamma"
+      b2 = ebInsert '!' (ebEnd (ebRight (ebHome b1)))   -- "alpha gamma!"
+      b3 = ebKillToEnd (ebWordRight (ebHome b2))        -- "alpha"
+      b4 = ebInsertText "ok " (ebKillToStart (ebDelete (ebBackspace (ebInsert 'X' (ebLeft b3)))))
+      encRound = decodeHistoryLine (encodeHistoryLine "scope push s {\n  env.set A \"a\\b\"\n}")
+      hist = ["echo one", "git status", "echo two", "git diff --stat"]
+      hit1 = searchHistoryReverse "git" hist 3
+      hit2 = searchHistoryReverse "git" hist 2
+  rLineEdit <- assertEq "Phase 2 LineEdit: EditBuf zipper ops, multiline history codec, and Ctrl-R reverse search"
+    ( "alpha gamma"
+    , "alpha gamma!"
+    , "alpha"
+    , "ok "
+    , 3
+    , "scope push s {\n  env.set A \"a\\b\"\n}"
+    , Just (3, "git diff --stat")
+    , Just (1, "git status")
+    )
+    ( ebText b1
+    , ebText b2
+    , ebText b3
+    , ebText b4
+    , ebCursor b4
+    , encRound
+    , hit1
+    , hit2
+    )
+
+  -- 2. Kind-aware Tab completion ($ -> scalar ONLY, @ -> list ONLY, namespaces, scope, entries, jobs, defs)
+  let cEnv = initialEnv
+        { ceVars = Map.fromList
+            [ ("MODE", KindScalar)
+            , ("MY_SCALAR", KindScalar)
+            , ("MY_LIST", KindList)
+            , ("FILES", KindList)
+            , ("args", KindList)
+            ]
+        , ceDefs = Map.singleton "harden-box" []
+        }
+  sampleMod <- either (error . T.unpack . formatDiag) pure
+    (parseScript "<mod>" "entry build { exit 0 }\nentry check { exit 0 }\n" >>= checkModule)
+  let cScalar = completePure cEnv (Just sampleMod) [1, 2] [] [] "echo \"hi $MY_" 13
+      cBraced = completePure cEnv (Just sampleMod) [1, 2] [] [] "echo \"${M" 9
+      cList   = completePure cEnv (Just sampleMod) [1, 2] [] [] "echo @MY_" 9
+      cSecNs  = completePure cEnv (Just sampleMod) [1, 2] [] [] "sec.l" 5
+      cScope  = completePure cEnv (Just sampleMod) [1, 2] [] [] "scope f" 7
+      cEntry  = completePure cEnv (Just sampleMod) [1, 2] [] [] ":run b" 6
+      cJob    = completePure cEnv (Just sampleMod) [1, 2] [] [] "fg %" 4
+      cDef    = completePure cEnv (Just sampleMod) [1, 2] ["git"] [] "hard" 4
+      lcpOk   = longestCommonPrefix ["sec.landlock", "sec.no_new_privs"] == "sec."
+  rComplete <- assertEq "Phase 2 Complete: $ scalar-only, @ list-only, namespaces, scope, entries, jobs, and defs"
+    ( ["$MY_SCALAR"]
+    , ["${MODE}", "${MY_SCALAR}"]
+    , ["@MY_LIST"]
+    , ["sec.landlock"]
+    , ["from-entry"]
+    , ["build"]
+    , ["%1", "%2"]
+    , ["harden-box"]
+    , True
+    )
+    ( crMatches cScalar
+    , crMatches cBraced
+    , crMatches cList
+    , crMatches cSecNs
+    , crMatches cScope
+    , crMatches cEntry
+    , crMatches cJob
+    , crMatches cDef
+    , lcpOk
+    )
+
+  -- 3. Live typestate & kind diagnostic preview (high-signal only, zero parse-flicker noise!)
+  let hIncomplete = computeLiveHint cEnv "" "scope push box { sec.land"
+      hTypestate  = computeLiveHint cEnv "" "scope push box { sec.landlock { ro /etc }"
+      hOkPrefix   = computeLiveHint cEnv "" "scope push box { sec.no_new_privs; sec.seccomp profile=hardened"
+      hKindBad    = computeLiveHint cEnv "" "echo $FILES"
+      hPhaseBad   = computeLiveHint cEnv "" "scope push bad { exec /bin/true }"
+      bgStripOk   = stripTrailingBg "sleep 5 & # note" == ("sleep 5", True)
+                 && stripTrailingBg "echo 'a &'" == ("echo 'a &'", False)
+  rLiveHint <- assertTrue "Phase 2 live typestate preview suppresses incomplete syntax while flagging typestate/kind/phase errors & ok delta"
+    ( hIncomplete == HintNone
+        && (case hTypestate of HintError m -> "sec.no_new_privs" `T.isInfixOf` m; _ -> False)
+        && (case hOkPrefix  of HintOk m    -> "+nnp" `T.isInfixOf` m && "+sc" `T.isInfixOf` m; _ -> False)
+        && (case hKindBad   of HintError m -> "is a list" `T.isInfixOf` m; _ -> False)
+        && (case hPhaseBad  of HintError m -> "terminal action" `T.isInfixOf` m; _ -> False)
+        && bgStripOk
+    )
+    ("inc=" <> show hIncomplete <> " ts=" <> show hTypestate <> " ok=" <> show hOkPrefix <> " kd=" <> show hKindBad <> " ph=" <> show hPhaseBad)
+
+  -- 4. Live Linux POSIX SIGTSTP -> JobStopped -> fg resume (normal process, zero zombies)
+  let normOut = tmp </> "resumed.txt"
+  normChecked <- either (error . T.unpack . formatDiag) pure
+    (parseScript "<stop-norm>"
+      ("/bin/sh -c 'kill -TSTP $$; printf resumed > \"" <> T.pack normOut <> "\"'\n")
+      >>= checkScript)
+  (normPid, _) <- spawnPosixJob False False False [] [] (lowerScript normChecked)
+  (normSt1, _) <- waitPosixJob False normPid Nothing []
+  (normSt2, _) <- resumePosixJobFg False normPid Nothing Nothing []
+  normGot <- readFile normOut
+  rStopNorm <- assertEq "Phase 2 live Linux SIGTSTP -> JobStopped -> fg resume completes cleanly"
+    (JobStopped 20, JobExited 0, "resumed")
+    (normSt1, normSt2, normGot)
+
+  -- 5. Live Linux :audit job SIGTSTP -> bg resume -> seccomp_unotify serviced in background without kernel stall!
+  let audDoneFile = tmp </> "aud-bg-done.txt"
+  audChecked <- either (error . T.unpack . formatDiag) pure
+    (parseScript "<stop-audit>" (T.unlines
+      [ "sec.no_new_privs"
+      , "sec.seccomp profile=hardened"
+      , "/usr/bin/python3 -c 'import os, signal, ctypes, errno; os.kill(os.getpid(), signal.SIGTSTP); libc=ctypes.CDLL(None, use_errno=True); r=libc.syscall(425, 1, 0); assert r == -1 and ctypes.get_errno() == errno.EPERM; open(\"" <> T.pack audDoneFile <> "\", \"w\").write(\"ok\")'"
+      ]) >>= checkScript)
+  (audPid, mAud) <- spawnPosixJob False False True [] [] (lowerScript audChecked)
+  rStopAudit <- case mAud of
+    Nothing -> pure (Fail "Phase 2 :audit SIGTSTP/bg" "AuditSession creation returned Nothing")
+    Just aud -> do
+      (audSt1, _) <- waitPosixJob False audPid (Just aud) []
+      -- Resume the audited job in the BACKGROUND while a separate foreground job runs
+      -- (passing `[aud]` as bgAuds proves foreground wait services background seccomp_unotify!)
+      resumePosixJobBg audPid
+      let fgSleeperSrc = "/usr/bin/python3 -c 'import time, os\nfor _ in range(50):\n if os.path.exists(\"" <> T.pack audDoneFile <> "\"): break\n time.sleep(0.02)'\n"
+      fgSleeper <- either (error . T.unpack . formatDiag) pure (parseScript "<fg-wait>" fgSleeperSrc >>= checkScript)
+      (fgPid, _) <- spawnPosixJob False False False [aud] [] (lowerScript fgSleeper)
+      (fgSt, _)  <- waitPosixJob False fgPid Nothing [aud]
+      -- Wait/reap the now-finished background audited child and verify its io_uring_setup event!
+      (audSt2, _) <- waitPosixJob False audPid (Just aud) []
+      evs <- auditSessionReadEvents aud
+      auditSessionClose aud
+      let hitIoUring = any (\case AuditSeccomp s _ _ -> s == "io_uring_setup"; _ -> False) evs
+      mLeftover <- pollJobPid audPid
+      assertEq "Phase 2 live Linux :audit SIGTSTP -> bg resume services seccomp_unotify without stalling & leaves zero zombies"
+        (JobStopped 20, JobExited 0, JobExited 0, True, Nothing)
+        (audSt1, fgSt, audSt2, hitIoUring, mLeftover)
+
+  -- 6. Live `kline repl` CLI: background `:audit <cmd> &`, `jobs`, `fg %1`, and capture of io_uring_setup!
+  let klineBin = "dist-newstyle/build/x86_64-linux/ghc-9.10.3/kline-0.1.0.0/x/kline/build/kline/kline"
+      bgReplScript = unlines
+        [ "scope push aud { sec.no_new_privs; sec.seccomp profile=hardened }"
+        , ":audit /usr/bin/python3 -c 'import ctypes, time; time.sleep(0.15); ctypes.CDLL(None).syscall(425, 1, 0)' &"
+        , "jobs"
+        , "fg %1"
+        , "echo \"after-fg:$LAST_RC\""
+        , ":quit"
+        ]
+  (ecBg, outBg, errBg) <- readProcessWithExitCode klineBin ["repl"] bgReplScript
+  rReplJobs <- assertTrue "Phase 2 kline repl supports :audit <cmd> &, jobs, and fg %1 with live denial capture"
+    ( ecBg == ExitSuccess
+        && "[1]" `T.isInfixOf` T.pack outBg
+        && "[audit]" `T.isInfixOf` T.pack outBg
+        && "io_uring_setup" `T.isInfixOf` T.pack outBg
+        && "after-fg:0" `T.isInfixOf` T.pack outBg
+    )
+    ("ecBg=" <> show ecBg <> " outBg=" <> outBg <> " errBg=" <> errBg)
+
+  -- 7. Real Linux PTY end-to-end test of raw-termios LineEdit + kind-aware Tab completion!
+  let ptyDriver = unlines
+        [ "import os, pty, select, subprocess, time"
+        , "master, slave = pty.openpty()"
+        , "env = dict(os.environ, XDG_STATE_HOME=" <> show tmp <> ")"
+        , "p = subprocess.Popen([" <> show klineBin <> ", 'repl'], stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True, start_new_session=True)"
+        , "os.close(slave)"
+        , "def drain(wait=0.25):"
+        , "  out = b''"
+        , "  end = time.time() + wait"
+        , "  while time.time() < end:"
+        , "    r, _, _ = select.select([master], [], [], 0.05)"
+        , "    if r:"
+        , "      try:"
+        , "        chunk = os.read(master, 4096)"
+        , "        if not chunk: break"
+        , "        out += chunk"
+        , "      except OSError: break"
+        , "  return out"
+        , "buf = drain(0.4)"
+        , "os.write(master, b'let { MY_SCALAR = \"tab-ok\"; MY_LIST = [\"a\"] }\\r')"
+        , "buf += drain(0.3)"
+        , "os.write(master, b'echo $MY_\\t\\r')"
+        , "buf += drain(0.3)"
+        , "os.write(master, b':quit\\r')"
+        , "buf += drain(0.4)"
+        , "rc = p.wait(timeout=5)"
+        , "os.close(master)"
+        , "txt = buf.decode('utf-8', 'replace')"
+        , "assert rc == 0 and 'tab-ok' in txt, f'rc={rc} txt={txt!r}'"
+        , "print('PTY_OK')"
+        ]
+  (ecPty, outPty, errPty) <- readProcessWithExitCode "/usr/bin/python3" ["-c", ptyDriver] ""
+  histPersisted <- doesFileExist (tmp </> "kline" </> "history")
+  rPty <- assertTrue "Phase 2 real Linux PTY exercises raw-termios LineEdit, $MY_<Tab> scalar completion, and persists history"
+    (ecPty == ExitSuccess && "PTY_OK" `T.isInfixOf` T.pack outPty && histPersisted)
+    ("ecPty=" <> show ecPty <> " outPty=" <> outPty <> " errPty=" <> errPty <> " hist=" <> show histPersisted)
+
+  removeDirectoryRecursive tmp
+  pure [rLineEdit, rComplete, rLiveHint, rStopNorm, rStopAudit, rReplJobs, rPty]
+
+-- ---------------------------------------------------------------------------
 -- Main
 
 main :: IO ()
@@ -1931,6 +2186,7 @@ main = do
     , testSeccompUnotifyAudit
     , testHardening
     , testPipeSugarAndRepl
+    , testPhase2Repl
     ]
   let failures = [ (n, m) | Fail n m <- results ]
       passed   = length [ () | Pass _ <- results ]

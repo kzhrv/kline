@@ -10,14 +10,32 @@ module Kline.Backend.Posix
   ( Posix (..)
   , PosixCtx (..)
   , AuditEvent (..)
+  , AuditSession (..)
+  , SavedTermios (..)
+  , JobWaitStatus (..)
+  , TermPollEvent (..)
   , runPosix
   , runPosixForeground
   , runPosixAudited
   , runPosixAuditedForeground
+  , spawnPosixJob
+  , waitPosixJob
+  , resumePosixJobFg
+  , resumePosixJobBg
+  , pollJobPid
+  , auditSessionReadEvents
+  , auditSessionClose
+  , termPollRead
   , evalPosixVal
   , evalPosixList
   , ttyInitShell
   , ttyRestoreShell
+  , ttySetRaw
+  , ttySetCooked
+  , ttyGetCols
+  , termiosCapture
+  , termiosRestore
+  , termiosFree
   , matchGlob
   ) where
 
@@ -33,14 +51,14 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
-import Data.Word (Word16, Word32, Word64)
+import Data.Word (Word16, Word32, Word64, Word8)
 import Foreign.C.Error (eINVAL, eNOSYS, errnoToIOError, getErrno)
 import Foreign.C.String (CString, withCString)
 import Foreign.C.Types (CInt (..), CSize (..), CUInt (..))
-import Foreign.Marshal.Alloc (alloca)
+import Foreign.Marshal.Alloc (alloca, allocaBytes)
 import Foreign.Marshal.Array (withArray)
 import Foreign.Marshal.Utils (withMany)
-import Foreign.Ptr (Ptr)
+import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (peek)
 import System.Directory (doesDirectoryExist, listDirectory)
 import System.Exit (ExitCode (..))
@@ -187,29 +205,162 @@ foreign import ccall unsafe "kline_cgroup_enter"
 foreign import ccall unsafe "kline_cgroup_kill"
   c_cgroup_kill :: CString -> IO CInt
 
+foreign import ccall unsafe "kline_child_reset_sigmask"
+  c_child_reset_sigmask :: IO ()
+
 foreign import ccall unsafe "kline_tty_init_shell"
   c_tty_init_shell :: IO CInt
 
 foreign import ccall unsafe "kline_tty_restore_shell"
   c_tty_restore_shell :: IO CInt
 
+foreign import ccall unsafe "kline_tty_set_raw"
+  c_tty_set_raw :: IO CInt
+
+foreign import ccall unsafe "kline_tty_set_cooked"
+  c_tty_set_cooked :: IO CInt
+
+foreign import ccall unsafe "kline_tty_get_cols"
+  c_tty_get_cols :: IO CInt
+
+foreign import ccall unsafe "kline_termios_alloc_capture"
+  c_termios_alloc_capture :: IO (Ptr ())
+
+foreign import ccall unsafe "kline_termios_restore"
+  c_termios_restore :: Ptr () -> IO ()
+
+foreign import ccall unsafe "kline_termios_free"
+  c_termios_free :: Ptr () -> IO ()
+
 foreign import ccall unsafe "kline_tty_setup_child"
-  c_tty_setup_child :: CInt -> IO CInt
+  c_tty_setup_child :: CInt -> CInt -> IO CInt
 
 foreign import ccall unsafe "kline_tty_give_fg"
   c_tty_give_fg :: CPid -> IO CInt
 
+foreign import ccall unsafe "kline_tty_set_bg_pgid"
+  c_tty_set_bg_pgid :: CPid -> IO CInt
+
 foreign import ccall unsafe "kline_tty_reclaim_fg"
   c_tty_reclaim_fg :: IO CInt
 
--- | Initialize interactive shell TTY ownership & signal isolation. Returns
--- 'True' when stdin is an interactive terminal.
+foreign import ccall unsafe "kline_cont_pgrp"
+  c_cont_pgrp :: CPid -> IO CInt
+
+foreign import ccall unsafe "kline_poll_job_pid"
+  c_poll_job_pid :: CPid -> Ptr CInt -> IO CInt
+
+foreign import ccall unsafe "kline_audit_session_create"
+  c_audit_session_create :: Ptr CInt -> IO (Ptr ())
+
+foreign import ccall unsafe "kline_audit_session_fd"
+  c_audit_session_fd :: Ptr () -> IO CInt
+
+foreign import ccall unsafe "kline_audit_session_drain"
+  c_audit_session_drain :: Ptr () -> IO ()
+
+foreign import ccall unsafe "kline_audit_session_close"
+  c_audit_session_close :: Ptr () -> IO ()
+
+foreign import ccall safe "kline_wait_job"
+  c_wait_job :: CPid -> Ptr () -> Ptr (Ptr ()) -> CInt -> Ptr CInt -> IO CInt
+
+foreign import ccall safe "kline_term_poll_read"
+  c_term_poll_read :: CInt -> Ptr (Ptr ()) -> CInt -> Ptr Word8 -> CInt -> Ptr CInt -> IO CInt
+
+-- | Opaque handle to a resumable @seccomp_unotify@ audit session (survives
+-- @Ctrl-Z@ / @fg@ / @bg@ in interactive job control).
+newtype AuditSession = AuditSession { unAuditSession :: Ptr () }
+  deriving (Eq, Show)
+
+-- | Opaque snapshot of a stopped foreground job's terminal attributes.
+newtype SavedTermios = SavedTermios { unSavedTermios :: Ptr () }
+  deriving (Eq, Show)
+
+-- | Outcome of waiting on or polling a POSIX job.
+data JobWaitStatus
+  = JobExited !Int  -- ^ Normalized exit code (or @128 + sig@)
+  | JobStopped !Int -- ^ Stopped by signal (e.g. @SIGTSTP@ = 20)
+  deriving (Eq, Show)
+
+-- | Single-threaded poll event returned by 'termPollRead'.
+data TermPollEvent
+  = PollBytes !BS.ByteString
+  | PollEOF
+  | PollSigChld
+  | PollTimeout
+  deriving (Eq, Show)
+
+-- | Initialize interactive shell TTY ownership, cooked termios snapshot, and
+-- @signalfd(SIGCHLD)@. Returns 'True' when stdin is an interactive terminal.
 ttyInitShell :: IO Bool
 ttyInitShell = (/= 0) <$> c_tty_init_shell
 
--- | Restore original TTY foreground process group and signal dispositions.
+-- | Restore original termios, TTY foreground pgrp, signal dispositions, and
+-- @SIGCHLD@ mask.
 ttyRestoreShell :: IO ()
 ttyRestoreShell = void c_tty_restore_shell
+
+-- | Switch TTY stdin to raw mode for interactive line editing.
+ttySetRaw :: IO ()
+ttySetRaw = void c_tty_set_raw
+
+-- | Restore TTY stdin to cooked mode before handing off to a child process.
+ttySetCooked :: IO ()
+ttySetCooked = void c_tty_set_cooked
+
+-- | Query terminal column width (defaults to 80 when unavailable).
+ttyGetCols :: IO Int
+ttyGetCols = fromIntegral <$> c_tty_get_cols
+
+-- | Capture the current terminal attributes (for a stopped interactive job).
+termiosCapture :: IO (Maybe SavedTermios)
+termiosCapture = do
+  p <- c_termios_alloc_capture
+  pure (if p == nullPtr then Nothing else Just (SavedTermios p))
+
+-- | Restore a previously captured job's terminal attributes.
+termiosRestore :: SavedTermios -> IO ()
+termiosRestore (SavedTermios p) = c_termios_restore p
+
+-- | Free a captured 'SavedTermios' snapshot.
+termiosFree :: SavedTermios -> IO ()
+termiosFree (SavedTermios p) = c_termios_free p
+
+-- | Drain and read all deduplicated 'AuditEvent's recorded by an 'AuditSession'.
+auditSessionReadEvents :: AuditSession -> IO [AuditEvent]
+auditSessionReadEvents (AuditSession ptr) = do
+  c_audit_session_drain ptr
+  afd <- c_audit_session_fd ptr
+  if afd < 0
+    then pure []
+    else do
+      dupFd <- dup (Fd afd)
+      ignoreIO (void (fdSeek dupFd AbsoluteSeek 0))
+      bs <- readAllFd dupFd
+      pure (nub (parseAuditEvents bs))
+
+-- | Close all parent-side FDs owned by an 'AuditSession' and free it.
+auditSessionClose :: AuditSession -> IO ()
+auditSessionClose (AuditSession ptr) = c_audit_session_close ptr
+
+-- | Single-threaded poll over @STDIN_FILENO@, @signalfd(SIGCHLD)@, and all
+-- active background 'AuditSession's (servicing @seccomp_unotify@ transparently).
+termPollRead :: Int -> [AuditSession] -> IO TermPollEvent
+termPollRead timeoutMs audits =
+  withArray (map unAuditSession audits) $ \audPtr ->
+    allocaBytes 64 $ \bufPtr ->
+      alloca $ \nPtr -> do
+        rc <- c_term_poll_read (fromIntegral timeoutMs) audPtr (fromIntegral (length audits)) bufPtr 64 nPtr
+        case rc of
+          1 -> do
+            n <- fromIntegral <$> peek nPtr
+            bs <- BS.packCStringLen (castPtr bufPtr, n)
+            pure (PollBytes bs)
+          0 -> pure PollEOF
+          2 -> pure PollSigChld
+          3 -> pure PollTimeout
+          _ -> pure PollEOF
 
 -- ---------------------------------------------------------------------------
 -- Context & Error handling
@@ -274,16 +425,52 @@ evalPosixList m = do
 -- proper process-group & controlling-TTY handoff (@setpgid@ + @tcsetpgrp@
 -- before any @ns.unshare@ / @execve@), reclaiming TTY ownership on exit.
 runPosixForeground :: Bool -> [Text] -> Closed Posix -> IO Int
-runPosixForeground isTty args (Posix action) = do
+runPosixForeground isTty args prog = do
+  (jobPid, _) <- spawnPosixJob isTty True False [] args prog
+  (st, mTerm) <- waitPosixJob isTty jobPid Nothing []
+  maybe (pure ()) termiosFree mTerm
+  pure $ case st of
+    JobExited c   -> c
+    JobStopped s  -> KT.exitCodeFromSignal s
+
+-- | Spawn a POSIX job (foreground or background, optionally supervised via a
+-- resumable 'AuditSession') with clean signal mask reset and process-group
+-- isolation. Closes any parent-side 'AuditSession' handles in the child.
+spawnPosixJob
+  :: Bool             -- ^ Is interactive TTY?
+  -> Bool             -- ^ Foreground job (grab controlling TTY)?
+  -> Bool             -- ^ Enable resumable @seccomp_unotify@ auditing?
+  -> [AuditSession]   -- ^ Existing parent background audit sessions to close in child
+  -> [Text]           -- ^ Positional script args
+  -> Closed Posix
+  -> IO (ProcessID, Maybe AuditSession)
+spawnPosixJob isTty isFg isAudited existingAuds args (Posix action) = do
+  when (isTty && isFg) ttySetCooked
+  (mAud, childSv1) <- if isAudited
+    then alloca $ \sv1Ptr -> do
+      sPtr <- c_audit_session_create sv1Ptr
+      if sPtr == nullPtr
+        then pure (Nothing, -1)
+        else do
+          sv1 <- peek sv1Ptr
+          pure (Just (AuditSession sPtr), sv1)
+    else pure (Nothing, -1)
+  let closeIfOpen f = when (f >= 0) (ignoreIO (closeFd (Fd f)))
+      grabTtyC = if isTty && isFg then 1 else 0
   flushStd
   parentPid <- getProcessID
   childPid <- forkProcess $ do
-    when isTty (void (c_tty_setup_child 0))
+    void (c_tty_setup_child grabTtyC 1)
+    maybe (pure ()) auditSessionClose mAud
+    forM_ existingAuds auditSessionClose
+    mSockFd <- if childSv1 >= 0
+      then Just . Fd <$> c_relocate_high_cloexec childSv1
+      else pure Nothing
     let ctx0 = PosixCtx
           { posixArgs         = args
           , posixChainPrefix  = []
           , posixExpectedPpid = Just parentPid
-          , posixAuditSockFd  = Nothing
+          , posixAuditSockFd  = mSockFd
           , posixOfflineNet   = False
           , posixKeptCaps     = []
           }
@@ -297,8 +484,70 @@ runPosixForeground isTty args (Posix action) = do
           pure 111
     flushStd
     exitIntImmediately code
-  when isTty (void (c_tty_give_fg childPid))
-  waitForPid childPid `finally` when isTty (void c_tty_reclaim_fg)
+  closeIfOpen childSv1
+  if isTty && isFg
+    then void (c_tty_give_fg childPid)
+    else void (c_tty_set_bg_pgid childPid)
+  pure (childPid, mAud)
+
+-- | Wait on a foreground job until it exits or stops (@SIGTSTP@/@SIGSTOP@),
+-- servicing both its own 'AuditSession' and any active background sessions,
+-- capturing stopped job @termios@ and reclaiming TTY ownership cleanly.
+waitPosixJob
+  :: Bool
+  -> ProcessID
+  -> Maybe AuditSession
+  -> [AuditSession]
+  -> IO (JobWaitStatus, Maybe SavedTermios)
+waitPosixJob isTty jobPid mFgAud bgAuds =
+  (do
+      let fgPtr = maybe nullPtr unAuditSession mFgAud
+      st <- withArray (map unAuditSession bgAuds) $ \bgPtr ->
+        alloca $ \codePtr -> do
+          rc <- c_wait_job jobPid fgPtr bgPtr (fromIntegral (length bgAuds)) codePtr
+          case rc of
+            0 -> JobExited . fromIntegral <$> peek codePtr
+            1 -> JobStopped . fromIntegral <$> peek codePtr
+            _ -> JobExited <$> waitForPid jobPid
+      mSaved <- case st of
+        JobStopped _ | isTty -> termiosCapture
+        _                    -> pure Nothing
+      pure (st, mSaved))
+    `finally` when isTty (void c_tty_reclaim_fg >> ttySetCooked)
+
+-- | Resume a stopped or background job in the foreground, restoring its saved
+-- @termios@ (if any), handing over @tcsetpgrp@, sending @SIGCONT@ to @-jobPid@,
+-- and resuming wait + @seccomp_unotify@ supervision.
+resumePosixJobFg
+  :: Bool
+  -> ProcessID
+  -> Maybe SavedTermios
+  -> Maybe AuditSession
+  -> [AuditSession]
+  -> IO (JobWaitStatus, Maybe SavedTermios)
+resumePosixJobFg isTty jobPid mTerm mFgAud bgAuds = do
+  when isTty $ do
+    case mTerm of
+      Just t  -> termiosRestore t
+      Nothing -> ttySetCooked
+    void (c_tty_give_fg jobPid)
+  void (c_cont_pgrp jobPid)
+  waitPosixJob isTty jobPid mFgAud bgAuds
+
+-- | Resume a stopped job in the background (@SIGCONT@ to @-jobPid@).
+resumePosixJobBg :: ProcessID -> IO ()
+resumePosixJobBg jobPid = void (c_cont_pgrp jobPid)
+
+-- | Targeted non-blocking check (@WNOHANG | WUNTRACED@) of a single job PID
+-- (never steals status from unrelated children).
+pollJobPid :: ProcessID -> IO (Maybe JobWaitStatus)
+pollJobPid jobPid =
+  alloca $ \codePtr -> do
+    rc <- c_poll_job_pid jobPid codePtr
+    case rc of
+      1 -> Just . JobExited . fromIntegral <$> peek codePtr
+      2 -> Just . JobStopped . fromIntegral <$> peek codePtr
+      _ -> pure Nothing
 
 -- | Execute a closed @kline@ program inside an isolated child while capturing
 -- runtime kernel denials via @seccomp_unotify@ (@SECCOMP_FILTER_FLAG_NEW_LISTENER@):
@@ -326,7 +575,8 @@ runPosixAuditedForeground isTty args (Posix action) = do
           flushStd
           parentPid <- getProcessID
           childPid <- forkProcess $ do
-            when isTty (void (c_tty_setup_child 0))
+            c_child_reset_sigmask
+            when isTty (void (c_tty_setup_child 1 0))
             closeIfOpen sv0
             closeIfOpen audFd
             sv1High <- c_relocate_high_cloexec sv1
@@ -407,6 +657,7 @@ spawnChild (Posix sub) ctx = do
   flushStd
   parentPid <- getProcessID
   forkProcess $ do
+    c_child_reset_sigmask
     code <-
       ((sub ctx { posixChainPrefix = [], posixExpectedPpid = Just parentPid })
         `catch` \(ExecFailure prog err) -> do
@@ -937,6 +1188,7 @@ instance KlineOpen Posix where
     (r, w) <- createPipe
     flushStd
     p <- forkProcess $ do
+      c_child_reset_sigmask
       closeFd r
       moveFd stdOutput w
       code <-
@@ -1028,6 +1280,7 @@ instance KlineOpen Posix where
     (r, w) <- createPipe
     flushStd
     p <- forkProcess $ do
+      c_child_reset_sigmask
       closeFd r
       moveFd stdOutput w
       code <-

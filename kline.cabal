@@ -59,6 +59,8 @@ library
     Kline.Frontend.Lower
     Kline.Hooks
     Kline.Repl
+    Kline.Repl.Complete
+    Kline.Repl.LineEdit
   build-depends:
     , base        >= 4.19 && < 5
     , bytestring  >= 0.11 && < 0.13
