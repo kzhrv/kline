@@ -12,7 +12,7 @@
 --   @tcsetpgrp@ handoff before any @ns.unshare@ / @execve@, while the parent
 --   shell remains alive and un-sandboxed.
 -- * Built-in @:plan@, @:audit@ (@seccomp_unotify@), @:load@, @scope from-entry@
---   (extracting sandbox prefixes from @maur@ @plan.kl@ or @KBUILD.kl@ entries),
+--   (extracting sandbox prefixes from multi-entry @.kl@ recipes or plan modules),
 --   @scope scratch@, and lossless @:export [--snapshot|--replay]@.
 module Kline.Repl
   ( ReplBinding (..)
@@ -24,6 +24,7 @@ module Kline.Repl
   , defaultReplConfig
   , initReplState
   , cleanupReplState
+  , effectiveScopeCwd
   , formatPrompt
   , summarizeScopeTags
   , extractSetupPrefix
@@ -35,6 +36,7 @@ module Kline.Repl
 import Control.Exception (IOException, bracket, try)
 import Control.Monad (forM_, unless, void, when)
 import Data.Char (isSpace)
+import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
@@ -51,7 +53,7 @@ import System.Directory
   , removeDirectoryRecursive
   , setCurrentDirectory
   )
-import System.FilePath ((</>))
+import System.FilePath (normalise, (</>))
 import System.IO (hFlush, hIsEOF, stderr, stdin, stdout)
 import System.IO.Error (isAlreadyExistsError)
 import System.Posix.Directory qualified as PosixDir
@@ -108,7 +110,7 @@ import Kline.Frontend.Meta (Meta)
 import Kline.Frontend.Parser (parseScript)
 import Kline.Frontend.Span (Diag, Located (..), Pos (..), Span (..), formatDiag)
 import Kline.Hooks (loadModuleFile, loadScriptFile)
-import Kline.Types (LandlockRule (..), NsKind (..))
+import Kline.Types (LandlockRule (..), NsKind (..), SeccompSpec (..))
 
 -- | One host-level @let@ binding, preserving both its original AST RHS (for
 -- @:export --replay@) and its evaluated value (for fast execution & @:export --snapshot@).
@@ -126,7 +128,7 @@ data ScopeFrame = ScopeFrame
   , sfScratchDirs :: ![FilePath]
   }
 
--- | Configuration for launching 'runRepl' (either standalone or embedded in @maur@).
+-- | Configuration for launching 'runRepl' (either standalone or embedded).
 data ReplConfig = ReplConfig
   { rcInitialModule :: !(Maybe (FilePath, CheckedModule))
   , rcInitialScope  :: !(Maybe (Text, [CheckedOpen]))
@@ -349,13 +351,35 @@ summarizeScopeTags frames@(top : _) =
        ++ ["tmpfs:ephemeral" | hasTmpfs && not hasPivot]
        ++ ["scratch" | hasScratch]
 
+-- | Compute the effective working directory for prompt display by replaying
+-- @ns.pivot_root@ (which resets CWD to @/@) and transactional @fs.cd@ ops
+-- across the active scope stack over the host CWD.
+effectiveScopeCwd :: ReplState -> FilePath -> FilePath
+effectiveScopeCwd st hostCwd = foldl step hostCwd (allScopeOps st)
+  where
+    step _   (OPivotRoot _) = "/"
+    step cur (OCd cv)       = case resolveStaticVal (rsHostEnv st) cv of
+      Just d | not (T.null d) ->
+        let s = T.unpack d
+        in if "/" `T.isPrefixOf` d then normalise s else normalise (cur </> s)
+      _ -> cur
+    step cur _ = cur
+
+    resolveStaticVal env = \case
+      CValLit t     -> Just t
+      CValVar v     -> case Map.lookup v env of
+        Just (ReplScalar _ t) -> Just t
+        _                     -> Nothing
+      CValConcat vs -> T.concat <$> traverse (resolveStaticVal env) vs
+
 formatPrompt :: ReplState -> FilePath -> FilePath -> Text
-formatPrompt st homeDir cwdPath =
-  let shortCwd =
-        case T.stripPrefix (T.pack homeDir) (T.pack cwdPath) of
+formatPrompt st homeDir hostCwd =
+  let effCwd = effectiveScopeCwd st hostCwd
+      shortCwd =
+        case T.stripPrefix (T.pack homeDir) (T.pack effCwd) of
           Just rest | T.null rest              -> "~"
                     | "/" `T.isPrefixOf` rest  -> "~" <> rest
-          _                                    -> T.pack cwdPath
+          _                                    -> T.pack effCwd
       rcTag = if rsLastRc st /= 0 then "!" <> T.pack (show (rsLastRc st)) <> " " else ""
   in case rsScopes st of
        [] ->
@@ -372,17 +396,18 @@ formatPrompt st homeDir cwdPath =
 runRepl :: ReplConfig -> IO Int
 runRepl cfg =
   bracket ttyInitShell (\_ -> ttyRestoreShell) $ \isTty -> do
-    let st0 = initReplState isTty cfg
-    bracket (pure st0) cleanupReplState $ \stInit -> do
+    stRef <- newIORef (initReplState isTty cfg)
+    bracket (pure stRef) (\r -> readIORef r >>= cleanupReplState) $ \_ -> do
       homeDir <- either (const "") id <$> try @IOException getHomeDirectory
       case rcBanner cfg of
         Just b | isTty -> TIO.putStrLn b
         _              -> pure ()
       when (isTty && maybe True (const False) (rcBanner cfg)) $
         TIO.putStrLn "kline interactive sandbox shell (:help for commands, :quit or Ctrl-D to exit)"
-      loop homeDir stInit
+      loop homeDir stRef
   where
-    loop homeDir st = do
+    loop homeDir stRef = do
+      st <- readIORef stRef
       cwdPath <- either (const ".") id <$> try @IOException getCurrentDirectory
       when (rsIsTty st) $ do
         TIO.putStr (formatPrompt st homeDir cwdPath)
@@ -391,14 +416,15 @@ runRepl cfg =
       case mInput of
         Nothing -> do
           when (rsIsTty st) (TIO.putStrLn "")
-          cleanupReplState st
           pure (rsLastRc st)
         Just raw -> do
           res <- replEvalLine st raw
           case res of
-            ReplContinue st' -> loop homeDir st'
+            ReplContinue st' -> do
+              writeIORef stRef st'
+              loop homeDir stRef
             ReplExit code st' -> do
-              cleanupReplState st'
+              writeIORef stRef st'
               pure code
 
 -- | Read one logical REPL entry, continuing across lines while @{ ... }@ braces
@@ -428,25 +454,37 @@ readLogicalInput isTty = do
               go acc' (braceBalance combined)
 
 braceBalance :: Text -> Int
-braceBalance = go 0 False False . T.unpack
+braceBalance = go 0 . T.unpack
   where
-    go d _ _ [] = d
-    go d True esc (c : cs)
-      | esc       = go d True False cs
-      | c == '\\' = go d True True cs
-      | c == '"'  = go d False False cs
-      | otherwise = go d True False cs
-    go d False _ (c : cs) = case c of
-      '"'  -> go d True False cs
-      '\'' -> go d False False (dropSingle cs)
-      '#'  -> go d False False (dropWhile (/= '\n') cs)
-      '{'  -> go (d + 1) False False cs
-      '}'  -> go (d - 1) False False cs
-      _    -> go d False False cs
+    go d [] = d
+    go d ('"' : '"' : '"' : cs)    = goTripleDouble d False cs
+    go d ('\'' : '\'' : '\'' : cs) = goTripleSingle d cs
+    go d ('"' : cs)                = goDouble d False cs
+    go d ('\'' : cs)               = goSingle d cs
+    go d ('#' : cs)                = go d (dropWhile (/= '\n') cs)
+    go d ('{' : cs)                = go (d + 1) cs
+    go d ('}' : cs)                = go (d - 1) cs
+    go d (_ : cs)                  = go d cs
 
-    dropSingle [] = []
-    dropSingle ('\'' : cs) = cs
-    dropSingle (_ : cs) = dropSingle cs
+    goDouble d _ []            = d
+    goDouble d True (_ : cs)   = goDouble d False cs
+    goDouble d False ('\\' : cs) = goDouble d True cs
+    goDouble d False ('"' : cs)  = go d cs
+    goDouble d False (_ : cs)    = goDouble d False cs
+
+    goSingle d []          = d
+    goSingle d ('\'' : cs) = go d cs
+    goSingle d (_ : cs)    = goSingle d cs
+
+    goTripleDouble d _ []                      = d + 1
+    goTripleDouble d True (_ : cs)             = goTripleDouble d False cs
+    goTripleDouble d False ('\\' : cs)         = goTripleDouble d True cs
+    goTripleDouble d False ('"' : '"' : '"' : cs) = go d cs
+    goTripleDouble d False (_ : cs)            = goTripleDouble d False cs
+
+    goTripleSingle d []                        = d + 1
+    goTripleSingle d ('\'' : '\'' : '\'' : cs) = go d cs
+    goTripleSingle d (_ : cs)                  = goTripleSingle d cs
 
 -- ---------------------------------------------------------------------------
 -- REPL command & statement evaluator
@@ -556,7 +594,7 @@ handleScopePush st arg =
       TIO.hPutStrLn stderr "kline: usage: scope push [name] { <open prefix statements...> }"
       pure (ReplContinue (setLastRc 2 st))
     (before, braceAndBody) ->
-      case T.stripPrefix "{" braceAndBody >>= T.stripSuffix "}" . T.stripEnd of
+      case extractBracedBody braceAndBody of
         Nothing -> do
           TIO.hPutStrLn stderr "kline: scope push block must be enclosed in '{ ... }'"
           pure (ReplContinue (setLastRc 2 st))
@@ -588,6 +626,51 @@ handleScopePush st arg =
                     { rsScopes       = fr : rsScopes st
                     , rsNextScopeNum = rsNextScopeNum st + 1
                     })
+
+-- | Extract the body inside @{ ... }@, respecting quotes, nested braces, and
+-- optional trailing whitespace or @# ...@ comment after the closing @}@.
+extractBracedBody :: Text -> Maybe Text
+extractBracedBody raw = case T.unpack raw of
+  ('{' : cs) -> go 1 [] cs
+  _          -> Nothing
+  where
+    trailingOk rest =
+      let s = dropWhile isSpace rest
+      in null s || case s of ('#' : _) -> True; _ -> False
+
+    go :: Int -> String -> String -> Maybe Text
+    go _ _ [] = Nothing
+    go d acc ('"' : '"' : '"' : cs) = goTripleDouble d ('"' : '"' : '"' : acc) False cs
+    go d acc ('\'' : '\'' : '\'' : cs) = goTripleSingle d ('\'' : '\'' : '\'' : acc) cs
+    go d acc ('"' : cs) = goDouble d ('"' : acc) False cs
+    go d acc ('\'' : cs) = goSingle d ('\'' : acc) cs
+    go d acc ('#' : cs) =
+      let (cmt, rest) = break (== '\n') cs
+      in go d (reverse cmt ++ ('#' : acc)) rest
+    go d acc ('{' : cs) = go (d + 1) ('{' : acc) cs
+    go 1 acc ('}' : cs) = if trailingOk cs then Just (T.pack (reverse acc)) else Nothing
+    go d acc ('}' : cs) = go (d - 1) ('}' : acc) cs
+    go d acc (c : cs)   = go d (c : acc) cs
+
+    goDouble _ _ _ [] = Nothing
+    goDouble d acc True (c : cs) = goDouble d (c : acc) False cs
+    goDouble d acc False ('\\' : cs) = goDouble d ('\\' : acc) True cs
+    goDouble d acc False ('"' : cs) = go d ('"' : acc) cs
+    goDouble d acc False (c : cs) = goDouble d (c : acc) False cs
+
+    goSingle _ _ [] = Nothing
+    goSingle d acc ('\'' : cs) = go d ('\'' : acc) cs
+    goSingle d acc (c : cs) = goSingle d (c : acc) cs
+
+    goTripleDouble _ _ _ [] = Nothing
+    goTripleDouble d acc True (c : cs) = goTripleDouble d (c : acc) False cs
+    goTripleDouble d acc False ('\\' : cs) = goTripleDouble d ('\\' : acc) True cs
+    goTripleDouble d acc False ('"' : '"' : '"' : cs) = go d ('"' : '"' : '"' : acc) cs
+    goTripleDouble d acc False (c : cs) = goTripleDouble d (c : acc) False cs
+
+    goTripleSingle _ _ [] = Nothing
+    goTripleSingle d acc ('\'' : '\'' : '\'' : cs) = go d ('\'' : '\'' : '\'' : acc) cs
+    goTripleSingle d acc (c : cs) = goTripleSingle d (c : acc) cs
 
 splitReplArgs :: Text -> [Text]
 splitReplArgs = go [] . T.stripStart
@@ -634,8 +717,13 @@ handleScopeLoad st arg =
           TIO.hPutStrLn stderr (formatDiag d)
           pure (ReplContinue (setLastRc 100 st))
         Right (Script stmts) -> do
-          let nonMeta = filter (\case Located _ (StmtMeta _) -> False; _ -> True) stmts
-          case checkOpenSeq (currentCheckEnv st) nonMeta of
+          let (fileMeta, revNonMeta) = foldl splitMeta (Map.empty, []) stmts
+              splitMeta (m, xs) (Located _ (StmtMeta fs)) = (Map.union (fmap locVal fs) m, xs)
+              splitMeta (m, xs) x                         = (m, x : xs)
+              nonMeta = reverse revNonMeta
+              baseEnv = currentCheckEnv st
+              envWithMeta = baseEnv { ceMeta = Map.union fileMeta (ceMeta baseEnv) }
+          case checkOpenSeq envWithMeta nonMeta of
             Left d -> do
               TIO.hPutStrLn stderr (formatDiag d)
               pure (ReplContinue (setLastRc 100 st))
@@ -1217,17 +1305,31 @@ varsInOpens = fst . foldl step (Set.empty, Set.empty)
             OEnvClear _        -> (Set.empty, Set.empty)
             OEnvLoad p _       -> (varsInVal p, Set.empty)
             OFdOpen _ _ _ p    -> (varsInVal p, Set.empty)
+            OFdCopy _ _        -> (Set.empty, Set.empty)
+            OFdMove _ _        -> (Set.empty, Set.empty)
+            OFdSwap _ _        -> (Set.empty, Set.empty)
+            OFdClose _         -> (Set.empty, Set.empty)
+            OFdCloseFrom _     -> (Set.empty, Set.empty)
             OFdHeredoc _ v     -> (varsInVal v, Set.empty)
+            OFdLock {}         -> (Set.empty, Set.empty)
             OFdListenTcp _ h _ _ -> (varsInVal h, Set.empty)
             OFdListenUnix _ p _  -> (varsInVal p, Set.empty)
+            ONoNewPrivs        -> (Set.empty, Set.empty)
             OLandlock rs       -> (Set.unions (map varsInLLRule rs), Set.empty)
+            ORlimit _          -> (Set.empty, Set.empty)
             OUidGid u g        -> (Set.union (varsInVal u) (varsInVal g), Set.empty)
+            OCapDrop _         -> (Set.empty, Set.empty)
+            OSeccomp (SeccompByProfile _) -> (Set.empty, Set.empty)
+            OSeccomp (SeccompByFile fp)   -> (varsInVal fp, Set.empty)
+            OUnshare _ _       -> (Set.empty, Set.empty)
             OHostname h        -> (varsInVal h, Set.empty)
             OMountTmpfs t _    -> (varsInVal t, Set.empty)
             OMountBind s d _   -> (Set.union (varsInVal s) (varsInVal d), Set.empty)
             OMountSymlink t l  -> (Set.union (varsInVal t) (varsInVal l), Set.empty)
             OPivotRoot nr      -> (varsInVal nr, Set.empty)
             OMountRemountRo t  -> (varsInVal t, Set.empty)
+            OPdeathsig _       -> (Set.empty, Set.empty)
+            OSubreaper         -> (Set.empty, Set.empty)
             OCgroupEnter d     -> (varsInVal d, Set.empty)
             OCgroupKill d      -> (varsInVal d, Set.empty)
             OLetScalar n rhs   -> (varsInScalarRhs rhs, Set.singleton n)
@@ -1247,7 +1349,6 @@ varsInOpens = fst . foldl step (Set.empty, Set.empty)
             OTimeout _ _ c     -> (varsInClosed c, Set.empty)
             OTryExec c         -> (varsInClosed c, Set.empty)
             OChain p as        -> (Set.union (varsInVal p) (Set.unions (map varsInArg as)), Set.empty)
-            _                  -> (Set.empty, Set.empty)
       in (Set.union refs (Set.difference used bound), Set.union bound added)
 
 varsInClosed :: CheckedClosed -> Set Text

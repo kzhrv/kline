@@ -37,6 +37,7 @@ import Kline.Repl
   , ScopeFrame (..)
   , cleanupReplState
   , defaultReplConfig
+  , effectiveScopeCwd
   , formatPrompt
   , initReplState
   , renderExportScript
@@ -1393,7 +1394,7 @@ testPivotRootAndMounts = do
         (rcRt,   simStdout osRt,   simMounts osRt,   simLandlock osRt,   simSeccomp osRt)
 
   let modMeta = Map.fromList
-        [ ("schema", MetaStr "maur.plan/v1")
+        [ ("schema", MetaStr "example.plan/v1")
         , ("steps", MetaList [MetaStr "step1", MetaStr "step2"])
         , ("caps", MetaObj (Map.singleton "step1" (MetaList [MetaStr "net:none"])))
         ]
@@ -1409,7 +1410,7 @@ testPivotRootAndMounts = do
           let (_, o1) = runSim defaultMockOS (lowerScript c1)
               (_, o2) = runSim defaultMockOS (lowerScript c2)
           in assertEq "renderModulePlan emits valid multi-entry .kl module with meta & executable entries"
-               (Just (MetaStr "maur.plan/v1"), "s1\n", "s2\n")
+               (Just (MetaStr "example.plan/v1"), "s1\n", "s2\n")
                (Map.lookup "schema" (cmMeta cm), simStdout o1, simStdout o2)
         other -> pure (Fail "renderModulePlan entries" (show other))
 
@@ -1766,11 +1767,13 @@ testPipeSugarAndRepl = do
     , "sh -c 'pwd > /sandbox-only-dir/pwd.txt'"
     ]
   gotPivPwd <- T.strip . T.pack <$> readFile pivOut
-  let pivTags = summarizeScopeTags (rsScopes stPiv)
+  let pivTags   = summarizeScopeTags (rsScopes stPiv)
+      pivPrompt = formatPrompt stPiv "/home/alice" "/home/alice/host-dir"
+      pivEffCwd = effectiveScopeCwd stPiv "/home/alice/host-dir"
   stAfterPiv <- evalSeq stPiv ["scope pop"]
-  rTransPiv <- assertEq "transactional scope: cd /sandbox-only-dir works inside pivot_root without mutating host CWD"
-    (0, "/sandbox-only-dir", True, True)
-    (rsLastRc stPiv, gotPivPwd, "pivot" `elem` pivTags, null (rsScopes stAfterPiv))
+  rTransPiv <- assertEq "transactional scope: cd /sandbox-only-dir works inside pivot_root and updates prompt CWD"
+    (0, "/sandbox-only-dir", True, True, "/sandbox-only-dir", True)
+    (rsLastRc stPiv, gotPivPwd, "pivot" `elem` pivTags, null (rsScopes stAfterPiv), pivEffCwd, "]:/sandbox-only-dir> " `T.isSuffixOf` pivPrompt)
 
   -- 4. REPL: static SecState typestate enforcement across stacked scopes + prompt tags
   stSecBad <- evalSeq stAfterPiv
@@ -1867,8 +1870,42 @@ testPipeSugarAndRepl = do
     )
     ("ecChk=" <> show ecChk <> " outChk=" <> outChk <> " ecRepl=" <> show ecRepl <> " outRepl=" <> outRepl)
 
+  -- 8. REPL polish: trailing comment after scope push }, scope load with meta, :export --replay seccomp file=$BPF, multiline """ heredoc
+  let metaPfxFile = tmp </> "meta-pfx.kl"
+  writeFile metaPfxFile $ unlines
+    [ "meta { target = \"/srv/data\" }"
+    , "let { D = meta.get target }"
+    , "env.set PFX_TARGET $D"
+    ]
+  stPolish <- evalSeq stSecPop
+    [ "let { BPF = env.get KLINE_TEST_BPF default=\"/tmp/custom.bpf\" }"
+    , "scope push cmt { sec.no_new_privs; sec.seccomp file=$BPF } # trailing comment"
+    , "scope load mp \"" <> T.pack metaPfxFile <> "\""
+    ]
+  let bpfReplay = renderExportScript ExportReplay stPolish
+      polishOk  = length (rsScopes stPolish) == 2
+               && rsLastRc stPolish == 0
+               && T.isInfixOf "env.get KLINE_TEST_BPF default=/tmp/custom.bpf" bpfReplay
+               && T.isInfixOf "sec.seccomp file=$" bpfReplay
+               && T.isInfixOf "env.set PFX_TARGET /srv/data" bpfReplay
+  cleanupReplState stPolish
+
+  let heredocRepl = unlines
+        [ "scope push hd {"
+        , "  fd.heredoc 0 '''"
+        , "'single' and brace { inside"
+        , "'''"
+        , "}"
+        , "cat"
+        , ":quit"
+        ]
+  (ecHd, outHd, _) <- readProcessWithExitCode klineBin ["repl"] heredocRepl
+  rReplPolish <- assertTrue "REPL handles trailing # comment on scope push, meta in scope load, seccomp file=$VAR replay export, and multiline '''"
+    (polishOk && ecHd == ExitSuccess && "'single' and brace { inside" `T.isInfixOf` T.pack outHd)
+    ("polishOk=" <> show polishOk <> " bpfReplay=" <> T.unpack bpfReplay <> " ecHd=" <> show ecHd <> " outHd=" <> outHd)
+
   removeDirectoryRecursive tmp
-  pure [rPipeSim, rBareBraceFail, rPipePosix, rTransEnv, rTransPiv, rSecPrompt, rScratch, rFromEntryExport, rCliRepl]
+  pure [rPipeSim, rBareBraceFail, rPipePosix, rTransEnv, rTransPiv, rSecPrompt, rScratch, rFromEntryExport, rCliRepl, rReplPolish]
 
 -- ---------------------------------------------------------------------------
 -- Main

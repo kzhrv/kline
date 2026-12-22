@@ -107,53 +107,57 @@ joinSec a b = SecState
   , secMountBlocked = secMountBlocked a || secMountBlocked b
   }
 
+-- | Advance the monotonic Linux security typestate across a single checked
+-- open operation (single source of truth shared by 'checkOneOpen' and
+-- 'secStateAfterOpens').
+stepSecState :: SecState -> CheckedOpen -> SecState
+stepSecState sec = \case
+  ONoNewPrivs ->
+    sec { secNoNewPrivs = True }
+  OLandlock rules ->
+    let hasNetNone = any (\case LLNetNone -> True; _ -> False) rules
+        hasTcpBind = any (\case LLNet LLBindTcp _ -> True; _ -> False) rules
+    in sec
+      { secLandlocked = True
+      , secNetDenied  = secNetDenied sec || (hasNetNone && not hasTcpBind)
+      }
+  OUidGid _ _ ->
+    sec { secPriv = PrivUnpriv, secUserNsCaps = False }
+  OCapDrop keep ->
+    sec
+      { secKeptNetBind = (secPriv sec == PrivNormal || secHasNetNs sec) && (CapNetBindService `elem` keep)
+      , secUserNsCaps  = False
+      , secCapsDropped = CapSysAdmin `notElem` keep
+      }
+  OSeccomp spec ->
+    let blocksMount = case spec of
+          SeccompByProfile SeccompHardened -> True
+          _                                -> False
+    in sec
+      { secSeccomped    = True
+      , secMountBlocked = secMountBlocked sec || blocksMount
+      }
+  OUnshare nss _ ->
+    let enteredUser = NsUser `elem` nss
+    in sec
+      { secHasUtsNs    = secHasUtsNs sec || (NsUts `elem` nss)
+      , secHasMountNs  = secHasMountNs sec || (NsMount `elem` nss)
+      , secHasNetNs    = secHasNetNs sec || (NsNet `elem` nss)
+      , secUserNsCaps  = if enteredUser then True else secUserNsCaps sec
+      , secCapsDropped = if enteredUser then False else secCapsDropped sec
+      }
+  OSplice _ thn els ->
+    joinSec (secStateAfterOpens sec thn) (secStateAfterOpens sec els)
+  OSpliceMatch _ arms def ->
+    foldl (\acc (_, ops) -> joinSec acc (secStateAfterOpens sec ops))
+      (secStateAfterOpens sec def)
+      arms
+  _ -> sec
+
 -- | Replay the monotonic Linux security typestate transition of a checked open
 -- sequence (used e.g. by interactive @scope from-entry@).
 secStateAfterOpens :: SecState -> [CheckedOpen] -> SecState
-secStateAfterOpens = foldl step
-  where
-    step sec = \case
-      ONoNewPrivs ->
-        sec { secNoNewPrivs = True }
-      OLandlock rules ->
-        let hasNetNone = any (\case LLNetNone -> True; _ -> False) rules
-            hasTcpBind = any (\case LLNet LLBindTcp _ -> True; _ -> False) rules
-        in sec
-          { secLandlocked = True
-          , secNetDenied  = secNetDenied sec || (hasNetNone && not hasTcpBind)
-          }
-      OUidGid _ _ ->
-        sec { secPriv = PrivUnpriv, secUserNsCaps = False }
-      OCapDrop keep ->
-        sec
-          { secKeptNetBind = (secPriv sec == PrivNormal || secHasNetNs sec) && (CapNetBindService `elem` keep)
-          , secUserNsCaps  = False
-          , secCapsDropped = CapSysAdmin `notElem` keep
-          }
-      OSeccomp spec ->
-        let blocksMount = case spec of
-              SeccompByProfile SeccompHardened -> True
-              _                                -> False
-        in sec
-          { secSeccomped    = True
-          , secMountBlocked = secMountBlocked sec || blocksMount
-          }
-      OUnshare nss _ ->
-        let enteredUser = NsUser `elem` nss
-        in sec
-          { secHasUtsNs    = secHasUtsNs sec || (NsUts `elem` nss)
-          , secHasMountNs  = secHasMountNs sec || (NsMount `elem` nss)
-          , secHasNetNs    = secHasNetNs sec || (NsNet `elem` nss)
-          , secUserNsCaps  = if enteredUser then True else secUserNsCaps sec
-          , secCapsDropped = if enteredUser then False else secCapsDropped sec
-          }
-      OSplice _ thn els ->
-        joinSec (secStateAfterOpens sec thn) (secStateAfterOpens sec els)
-      OSpliceMatch _ arms def ->
-        foldl (\acc (_, ops) -> joinSec acc (secStateAfterOpens sec ops))
-          (secStateAfterOpens sec def)
-          arms
-      _ -> sec
+secStateAfterOpens = foldl stepSecState
 
 data CheckedVal
   = CValLit !Text
@@ -564,8 +568,8 @@ checkOneOpen sp env = \case
     Right ([OFdListenUnix fd cp backlog], env)
 
   StmtNoNewPrivs ->
-    let s' = (ceSec env) { secNoNewPrivs = True }
-    in Right ([ONoNewPrivs], env { ceSec = s' })
+    let op = ONoNewPrivs
+    in Right ([op], env { ceSec = stepSecState (ceSec env) op })
 
   StmtLandlock rules -> do
     if not (secNoNewPrivs (ceSec env))
@@ -574,33 +578,24 @@ checkOneOpen sp env = \case
         then Left (Diag sp "'sec.landlock' requires at least one rule")
         else do
           crules <- mapM (checkLandlockRule env) rules
-          let hasNetNone = any (\case LLNetNone -> True; _ -> False) rules
-              hasTcpBind = any (\case LLNet LLBindTcp _ -> True; _ -> False) rules
-              s' = (ceSec env)
-                { secLandlocked = True
-                , secNetDenied  = secNetDenied (ceSec env) || (hasNetNone && not hasTcpBind)
-                }
-          Right ([OLandlock crules], env { ceSec = s' })
+          let op = OLandlock crules
+          Right ([op], env { ceSec = stepSecState (ceSec env) op })
 
   StmtRlimit lims -> Right ([ORlimit lims], env)
 
   StmtUidGid u g -> do
     cu <- checkVal env u
     cg <- checkVal env g
-    let s' = (ceSec env) { secPriv = PrivUnpriv, secUserNsCaps = False }
-    Right ([OUidGid cu cg], env { ceSec = s' })
+    let op = OUidGid cu cg
+    Right ([op], env { ceSec = stepSecState (ceSec env) op })
 
   StmtCapDrop keep ->
     let sec = ceSec env
     in if secPriv sec == PrivUnpriv && not (secUserNsCaps sec)
          then Left (Diag sp "typestate error: 'sec.cap_drop' cannot appear after 'sec.uidgid'")
          else
-           let s' = sec
-                 { secKeptNetBind = (secPriv sec == PrivNormal || secHasNetNs sec) && (CapNetBindService `elem` keep)
-                 , secUserNsCaps  = False
-                 , secCapsDropped = CapSysAdmin `notElem` keep
-                 }
-           in Right ([OCapDrop keep], env { ceSec = s' })
+           let op = OCapDrop keep
+           in Right ([op], env { ceSec = stepSecState sec op })
 
   StmtSeccomp spec ->
     if not (secNoNewPrivs (ceSec env))
@@ -609,29 +604,16 @@ checkOneOpen sp env = \case
         cspec <- case spec of
           SeccompByProfile p -> Right (SeccompByProfile p)
           SeccompByFile fp   -> SeccompByFile <$> checkVal env fp
-        let blocksMount = case spec of
-              SeccompByProfile SeccompHardened -> True
-              _                                -> False
-            s' = (ceSec env)
-              { secSeccomped    = True
-              , secMountBlocked = secMountBlocked (ceSec env) || blocksMount
-              }
-        Right ([OSeccomp cspec], env { ceSec = s' })
+        let op = OSeccomp cspec
+        Right ([op], env { ceSec = stepSecState (ceSec env) op })
 
   StmtUnshare nss mapRoot ->
     let sec = ceSec env
     in if (secPriv sec == PrivUnpriv || secCapsDropped sec) && not (secUserNsCaps sec) && NsUser `notElem` nss
          then Left (Diag sp "typestate error: unprivileged 'ns.unshare' requires including 'user' namespace")
          else
-           let enteredUser = NsUser `elem` nss
-               s' = sec
-                 { secHasUtsNs    = secHasUtsNs sec || (NsUts `elem` nss)
-                 , secHasMountNs  = secHasMountNs sec || (NsMount `elem` nss)
-                 , secHasNetNs    = secHasNetNs sec || (NsNet `elem` nss)
-                 , secUserNsCaps  = if enteredUser then True else secUserNsCaps sec
-                 , secCapsDropped = if enteredUser then False else secCapsDropped sec
-                 }
-           in Right ([OUnshare nss mapRoot], env { ceSec = s' })
+           let op = OUnshare nss mapRoot
+           in Right ([op], env { ceSec = stepSecState sec op })
 
   StmtHostname h ->
     let sec = ceSec env

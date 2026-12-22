@@ -1794,7 +1794,9 @@ int kline_cgroup_kill(const char *cg_dir) {
  * --------------------------------------------------------------------------- */
 
 static int kline_tty_saved = 0;
-static pid_t kline_saved_pgrp = -1;
+static pid_t kline_saved_fg_pgrp = -1;
+static pid_t kline_saved_self_pgrp = -1;
+static int kline_changed_self_pgrp = 0;
 static struct sigaction kline_sa_int;
 static struct sigaction kline_sa_quit;
 static struct sigaction kline_sa_tstp;
@@ -1815,8 +1817,11 @@ int kline_tty_init_shell(void) {
     return 0;
   }
   pid_t fg = tcgetpgrp(STDIN_FILENO);
+  pid_t self_pgrp = getpgrp();
   if (!kline_tty_saved) {
-    kline_saved_pgrp = fg;
+    kline_saved_fg_pgrp = fg;
+    kline_saved_self_pgrp = self_pgrp;
+    kline_changed_self_pgrp = 0;
     set_sig_disp(SIGINT,  SIG_IGN, &kline_sa_int);
     set_sig_disp(SIGQUIT, SIG_IGN, &kline_sa_quit);
     set_sig_disp(SIGTSTP, SIG_IGN, &kline_sa_tstp);
@@ -1824,9 +1829,15 @@ int kline_tty_init_shell(void) {
     set_sig_disp(SIGTTOU, SIG_IGN, &kline_sa_ttou);
     kline_tty_saved = 1;
   }
-  /* Best-effort own process group (fails with EPERM if already session leader). */
-  (void)setpgid(0, 0);
-  (void)tcsetpgrp(STDIN_FILENO, getpgrp());
+  /* Only create a new process group when not already in the foreground pgrp,
+     so embedded callers launched inside a wrapper pgrp are never stranded in
+     a background pgrp when kline_tty_restore_shell() returns control. */
+  if (fg != self_pgrp) {
+    if (setpgid(0, 0) == 0) {
+      kline_changed_self_pgrp = 1;
+    }
+    (void)tcsetpgrp(STDIN_FILENO, getpgrp());
+  }
   return 1;
 }
 
@@ -1834,8 +1845,11 @@ int kline_tty_restore_shell(void) {
   if (!kline_tty_saved) {
     return 0;
   }
-  if (kline_saved_pgrp > 0 && isatty(STDIN_FILENO)) {
-    (void)tcsetpgrp(STDIN_FILENO, kline_saved_pgrp);
+  if (kline_changed_self_pgrp && kline_saved_self_pgrp > 0) {
+    (void)setpgid(0, kline_saved_self_pgrp);
+  }
+  if (kline_saved_fg_pgrp > 0 && isatty(STDIN_FILENO)) {
+    (void)tcsetpgrp(STDIN_FILENO, kline_saved_fg_pgrp);
   }
   (void)sigaction(SIGINT,  &kline_sa_int,  NULL);
   (void)sigaction(SIGQUIT, &kline_sa_quit, NULL);
@@ -1843,7 +1857,9 @@ int kline_tty_restore_shell(void) {
   (void)sigaction(SIGTTIN, &kline_sa_ttin, NULL);
   (void)sigaction(SIGTTOU, &kline_sa_ttou, NULL);
   kline_tty_saved = 0;
-  kline_saved_pgrp = -1;
+  kline_saved_fg_pgrp = -1;
+  kline_saved_self_pgrp = -1;
+  kline_changed_self_pgrp = 0;
   return 0;
 }
 
