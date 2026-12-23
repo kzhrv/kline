@@ -1,5 +1,4 @@
-# Native KBUILD.kl recipe for kline — zero .SRCINFO, zero bash PKGBUILD,
-# zero fakeroot (root-owned Arch .pkg.tar.zst via bsdtar --uid 0 --gid 0).
+# Native KBUILD.kl recipe for kline (packs root-owned Arch .pkg.tar.zst via bsdtar --uid 0 --gid 0).
 #
 # Usage:
 #   maur inspect .

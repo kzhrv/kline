@@ -11,7 +11,7 @@ let {
 }
 
 fd.listen_tcp 3 "127.0.0.1:8080"             # pre-bind socket BEFORE sandboxing
-fd.heredoc    4 "secret=$SECRET\n"           # kernel-sealed immutable memfd (zero fork)
+fd.heredoc    4 "secret=$SECRET\n"           # kernel-sealed immutable memfd (in-process)
 
 splice match $MODE {                         # open K -> K prefix (exec statically forbidden)
   "prod" | "production" { env.set LOG_LEVEL "warn";  sec.rlimit nofile=65536 as=512MiB }
@@ -38,14 +38,14 @@ fd.close 5..
 - **Static Linux security typestate (`Kline.Frontend.Check`):**
   - Tracks `no_new_privs`, privilege drop (`uidgid`), `cap_drop`, UTS and mount namespaces, `landlock`, and `seccomp` along continuation paths and computes a sound $n$-ary meet across `splice` and `splice match` arms.
   - Statically rejects `sec.landlock`/`sec.seccomp` before `sec.no_new_privs`, `sec.cap_drop` or privileged port `<1024` binds after `sec.uidgid`, unprivileged non-`user` `ns.unshare`, and `ns.tmpfs`/`ns.bind_ro`/`ns.bind_rw` before `ns.unshare ... mount`.
-- **Zero-dependency modern Linux syscalls (`cbits/kline_linux.c`):**
+- **Native modern Linux syscalls (`cbits/kline_linux.c`):**
   - Adaptive **Landlock** (FS + TCP/UDP ports + ABI v6 signal/abstract-UNIX scopes)
   - Curated **seccomp** cBPF profiles (`hardened`, `no-ptrace`, `no-io-uring`) and `.bpf` file loader
   - Rootless **`ns.unshare`** (`user`/`net`/`mount`/`ipc`/`uts`/`pid`/`cgroup`), `ns.hostname`, **`ns.tmpfs`**, **`ns.bind_ro`** (preserving locked kernel mount flags), and **`ns.bind_rw`**
   - Pre-bound socket activation (`fd.listen_tcp`, `fd.listen_unix`), sealed immutable **`memfd_create`** heredocs, `close_range`, and `flock`
   - Monotonic **`sec.rlimit`** (with `KiB`/`MiB`/`GiB`/`s` units), **`sec.cap_drop`**, **`sec.uidgid`**, **`proc.pdeathsig`**, **`proc.subreaper`**, **cgroup v2** (`proc.cgroup`, `proc.cgroup_kill`), and race-free **`pidfd` + `poll()` `timeout`**
 - **Static metadata, multi-entry recipes, and phase-checked hooks (`Kline.Frontend.Meta`, `Kline.Hooks`):**
-  - Pure static `meta { ... }` blocks (zero-execution JSON or `.SRCINFO`-style `--kv` extraction, plus compile-time `meta.get` / `meta.list`).
+  - Pure static `meta { ... }` blocks (static JSON or `.SRCINFO`-style `--kv` extraction without execution, plus compile-time `meta.get` / `meta.list`).
   - Named `entry <name> { ... }` blocks sharing top-level `meta` and `def` thunks.
   - Recursive `include <path>` with cycle detection and `hooks.d/*.kl` orchestration (`runStageWithHooks`) enforcing `Kline 'Open` (`Prefix`) on `env:*` hooks and `Closed` on `pre:`/`post:`/`finally:` hooks.
 - **Three pluggable backends sharing the same `Cont` core:**
@@ -54,7 +54,7 @@ fd.close 5..
   - `Kline.Backend.Plan` — canonical, round-trippable `.kl` continuation visualizer.
 - **Interactive sandbox & supervision REPL (`Kline.Repl`):**
   - Transactional `Prefix` scope stack (`scope push`, `scope pop`, `scope scratch`, `scope load`, `scope from-entry`), where `cd`/`env.set`/`umask`/`let` append to the top frame (surviving `env.clear` and working inside `ns.pivot_root`) and revert cleanly on `scope pop`.
-  - Live `SecState` in the prompt (`kline[sandbox|nnp+ll+net:none+sc]:~/proj>`), zero-dep raw-termios line editing (`Ctrl-R`, kind-aware `Tab` completion, live typestate hints), full POSIX job control (`&`, `Ctrl-Z`, `jobs`, `fg`, `bg`), built-in `:load`, `:plan`, `:audit` (`seccomp_unotify`), `:step` / `kline step [--ops]` (interactive audited entry & op-level continuation debugger with mid-script `[d]ebug` shells), and lossless `:export [--snapshot|--replay]`.
+  - Live `SecState` in the prompt (`kline[sandbox|nnp+ll+net:none+sc]:~/proj>`), built-in raw-termios line editing (`Ctrl-R`, kind-aware `Tab` completion, live typestate hints), full POSIX job control (`&`, `Ctrl-Z`, `jobs`, `fg`, `bg`), built-in `:load`, `:plan`, `:audit` (`seccomp_unotify`), `:step` / `kline step [--ops]` (interactive audited entry & op-level continuation debugger with mid-script `[d]ebug` shells), and lossless `:export [--snapshot|--replay]`.
 
 ## Usage
 

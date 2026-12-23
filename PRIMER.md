@@ -73,7 +73,7 @@ Every example below is valid `.kl` code you can check with `kline check`, inspec
 
 ---
 
-### Level 1: Linear Chain-Loading (Zero-Overhead Glue)
+### Level 1: Linear Chain-Loading
 
 ```text
 #!/usr/bin/env kline
@@ -333,7 +333,7 @@ let {
 env.clear keep=[PATH, HOME]
 
 # Pass secret via a kernel-sealed immutable memfd on fd 3:
-#   - zero fork (memfd_create + MFD_ALLOW_SEALING)
+#   - in-process (memfd_create + MFD_ALLOW_SEALING, no fork)
 #   - never appears in `ps` (argv) or `/proc/pid/environ` (envp)
 #   - F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL prevents tampering
 fd.heredoc 3 """
@@ -493,7 +493,7 @@ entry test {
 See the full runnable version in [examples/recipe.kl](examples/recipe.kl).
 
 **What happens:**
-- `kline meta examples/recipe.kl` (or `--kv` for `.SRCINFO`-style lines) extracts `meta { ... }` with **zero execution**—the parser statically forbids `$var` or commands inside `meta`.
+- `kline meta examples/recipe.kl` (or `--kv` for `.SRCINFO`-style lines) extracts `meta { ... }` **statically without executing commands**—the parser statically forbids `$var` or commands inside `meta`.
 - `meta.get` and `meta.list` fold into compile-time literals during `kline check`.
 - `ns.unshare user mount` switches mount propagation to `MS_REC | MS_PRIVATE` and satisfies `secHasMountNs` in the typestate checker; `ns.bind_ro` automatically preserves locked kernel mount flags from `statvfs(2)` so unprivileged `MS_REMOUNT | MS_RDONLY` succeeds on modern Linux.
 - `defer { rm -rf $SRC $WORK }` runs in the parent host namespace after the isolated build child exits.
@@ -551,11 +551,11 @@ Every `kline plan` output (and Haskell `renderPlan` / `renderModulePlan`) emits 
 ```sh
 kline plan examples/sandbox.kl | kline check -
 ```
-The inspected/attested plan *is* the executable continuation—zero drift between what you audit and what runs.
+The inspected/attested plan *is* the executable continuation—no drift between what you audit and what runs.
 
 **Cold-Path `seccomp_unotify` Auditing (`runPosixAudited`):**
 When you want to see *why* a sandboxed binary failed without weakening enforcement, `Kline.Backend.Posix.runPosixAudited` (and `:audit` / `:step` in the REPL) installs a `SECCOMP_FILTER_FLAG_NEW_LISTENER` supervisor in the parent process:
-- Allowed syscalls stay **100% kernel fast-path** (zero overhead).
+- Allowed syscalls stay **100% kernel fast-path** (no hot-path overhead).
 - Denied `sec.seccomp` syscalls (e.g., `io_uring_setup`, `ptrace`) and offline `net:none` IPv4/IPv6 `connect(2)` attempts trap cleanly to the parent, record `(comm, syscall/target)`, and reply `-EPERM` / `-EACCES`—zero enforcement bypass!
 
 ---
@@ -589,14 +589,14 @@ kline[scratch/box|nnp+ll+net:none+sc+ns:mnt+scratch]:~/proj> :audit python3 -c '
 [audit] exit=0, 1 kernel denial(s):
   seccomp(python3): io_uring_setup (#425)
 
-# Turn an interactive session into a zero-overhead execve() .kl script!
+# Turn an interactive session into a standalone execve() .kl script!
 kline[scratch/box|nnp+ll+net:none+sc+ns:mnt+scratch]:~/proj> :export --replay run-box.kl
 kline[scratch/box|nnp+ll+net:none+sc+ns:mnt+scratch]:~/proj> scope pop
 kline[scratch|ns:mnt+scratch]:~/proj> scope pop         # deletes /tmp/kline-scratch-1234-0
 ```
 
-**Interactive superpowers built into `Kline.Repl` (still zero external Hackage deps):**
-- **Zero-dep raw-termios line editor (`Kline.Repl.LineEdit`):** single-threaded `poll()` loop (`-V0` safe), standard bindings (`Ctrl-A/E/K/U/W/L`, word movement), persistent history at `$XDG_STATE_HOME/kline/history` with `Ctrl-R` incremental reverse search, and multiline `{ ... }` / `"""..."""` continuations.
+**Interactive features built into `Kline.Repl`:**
+- **Built-in raw-termios line editor (`Kline.Repl.LineEdit`):** single-threaded `poll()` loop (`-V0` safe), standard bindings (`Ctrl-A/E/K/U/W/L`, word movement), persistent history at `$XDG_STATE_HOME/kline/history` with `Ctrl-R` incremental reverse search, and multiline `{ ... }` / `"""..."""` continuations.
 - **Kind-aware Tab completion & live typestate preview (`Kline.Repl.Complete`):** `$` completes *only* `KindScalar` variables; `@` completes *only* `KindList` variables; namespaces (`sec.`, `ns.`, `fd.`, ...), `scope` subcommands, `:step` / `:run` module entries, `def` thunks, and `%job` IDs all complete cleanly. While typing, `computeLiveHint` checks your buffer against `currentCheckEnv` in microseconds and displays dim inline typestate/kind errors or `prefix ok: +nnp +sc` previews.
 - **Full POSIX job control + resumable `:audit`:** foreground `setpgid` / `tcsetpgrp` handoff, trailing `&`, `Ctrl-Z`, `jobs`, `fg [%id]`, and `bg [%id]`. Even backgrounded `:audit <cmd> &` jobs keep their `seccomp_unotify` listener FDs drained inside the prompt's `poll()` loop so audited children never stall in the kernel.
 - **Recipe inspection:** `:load <file.kl>`, `:entries`, `:run [entry] [&]`, `scope load <prefix.kl>`, and `scope from-entry [--full] <file.kl> [entry]` let you drop straight into any recipe entry's exact sandbox!
@@ -715,7 +715,7 @@ Now instantiate `r` three ways—zero code changes:
 | [Kline.Hooks](src/Kline/Hooks.hs) | Recursive `include` loader with cycle detection + phase-checked `hooks.d/` orchestration |
 | [Kline.Repl](src/Kline/Repl.hs) | Transactional `Prefix` scope stack, job control, `:audit`, `:export`, and `:step` / `runStep` debugger |
 | [Kline.Repl.Complete](src/Kline/Repl/Complete.hs) | Pure kind-aware `$scalar`/`@list` Tab completion & inline live typestate preview |
-| [Kline.Repl.LineEdit](src/Kline/Repl/LineEdit.hs) | Zero-dep raw-termios line editor, single-threaded `poll()` multiplexer, persistent history & `Ctrl-R` |
+| [Kline.Repl.LineEdit](src/Kline/Repl/LineEdit.hs) | Built-in raw-termios line editor, single-threaded `poll()` multiplexer, persistent history & `Ctrl-R` |
 
 ### CLI Cheatsheet
 
@@ -724,7 +724,7 @@ kline                                               # interactive sandbox REPL (
 kline repl [--load=<f>] [--scope-entry=<f>:<e>]     # launch REPL with preloaded module/scope
 kline step [--ops] [--entry=NAME] recipe.kl [e...]  # audited entry or op-level continuation debugger
 kline check [--prefix] script.kl|-                  # parse + static/typestate verify (- reads stdin)
-kline meta  [--kv]     recipe.kl|-                  # extract static meta { ... } with zero execution
+kline meta  [--kv]     recipe.kl|-                  # extract static meta { ... } without execution
 kline entries          recipe.kl|-                  # list named entry blocks (source declaration order)
 kline plan  [--entry=NAME] script.kl|-              # print canonical executable continuation plan
 kline run   [--entry=NAME] script.kl -- args        # run via Posix fuser (vanishes on exec)
