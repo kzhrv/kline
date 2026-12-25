@@ -11,7 +11,7 @@ meta {
   version     = "0.2.0.0"
   release     = 1
   description = "Continuation-passing process orchestration shell inspired by execline"
-  url         = "https://github.com/kzhrv/kline"
+  url         = "https://tangled.org/kzhrv.tngl.sh/kline"
   arch        = ["x86_64"]
   license     = ["Apache-2.0"]
   depends     = ["glibc", "gmp", "libffi"]
