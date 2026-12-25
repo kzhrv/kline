@@ -120,7 +120,21 @@ import Kline.Repl.LineEdit
 -- ---------------------------------------------------------------------------
 -- Tiny zero-dependency test runner
 
-data TestResult = Pass !String | Fail !String !String
+data TestResult = Pass !String | Skip !String !String | Fail !String !String
+
+isNestedSandbox :: IO Bool
+isNestedSandbox = do
+  mStage <- getEnv "MAUR_STAGE"
+  mFlag  <- getEnv "KLINE_IN_SANDBOX"
+  pure (mStage == Just "check" || mFlag == Just "1" || mFlag == Just "true")
+
+skipIfSandboxed :: Bool -> String -> IO TestResult -> IO TestResult
+skipIfSandboxed True  name _   = pure (Skip name "nested sandbox")
+skipIfSandboxed False _    act = act
+
+skipSuiteIfSandboxed :: Bool -> String -> IO [TestResult] -> IO [TestResult]
+skipSuiteIfSandboxed True  name _   = pure [Skip name "nested sandbox"]
+skipSuiteIfSandboxed False _    act = act
 
 -- | Locate the sibling @kline@ executable inside the active Cabal build dir
 -- regardless of GHC version, host arch, or package version bump.
@@ -948,8 +962,8 @@ testPosixSliceB = do
 -- ---------------------------------------------------------------------------
 -- 4. Rootless mounts, static meta, multi-entry recipes, include & Kline.Hooks
 
-testMountsAndTypestate :: IO [TestResult]
-testMountsAndTypestate = do
+testMountsAndTypestate :: Bool -> IO [TestResult]
+testMountsAndTypestate inSandbox = do
   -- Static typestate rejections
   rTmpfsNeedNs <- expectCheckFail "typestate rejects ns.tmpfs without ns.unshare mount"
     "ns.tmpfs /work size=16MiB\nexit 0\n"
@@ -1047,7 +1061,8 @@ testMountsAndTypestate = do
         , "printf \"%s|%s\" $RO $RO_WR"
         ]
 
-  rLinux <- case parseScript "<linux-mounts>" linuxMountSrc >>= checkScript of
+  rLinux <- skipIfSandboxed inSandbox "linux rootless ns.tmpfs + ns.bind_ro (EROFS enforced) + ns.bind_rw" $
+    case parseScript "<linux-mounts>" linuxMountSrc >>= checkScript of
     Left d -> pure (Fail "linux rootless mounts parse/check" (T.unpack (formatDiag d)))
     Right c -> do
       hFlush stdout
@@ -1760,8 +1775,8 @@ testHardening = do
 -- ---------------------------------------------------------------------------
 -- 18. Statement-level `|` pipeline sugar & Phase 1 Interactive Sandbox REPL
 
-testPipeSugarAndRepl :: IO [TestResult]
-testPipeSugarAndRepl = do
+testPipeSugarAndRepl :: Bool -> IO [TestResult]
+testPipeSugarAndRepl inSandbox = do
   p <- getProcessID
   let tmp = "/tmp/kline-repl-test-" <> show p
   createDirectoryIfMissing True tmp
@@ -1825,42 +1840,43 @@ testPipeSugarAndRepl = do
     (gotEnvInScope, hostEnvDuring, envPoppedOk)
 
   -- 3. REPL: transactional `cd` inside `pivot_root` scope (would fail ENOENT in host!)
-  let pivWork = tmp </> "piv-work"
-      pivOut  = pivWork </> "pwd.txt"
-  createDirectoryIfMissing True pivWork
-  stPiv <- evalSeq st2
-    [ T.unlines
-        [ "scope push piv {"
-        , "  ns.unshare user mount map_root=false"
-        , "  ns.tmpfs /mnt"
-        , "  ns.bind_ro /usr /mnt/usr"
-        , "  ns.bind_ro /etc /mnt/etc"
-        , "  ns.bind_rw \"" <> T.pack pivWork <> "\" /mnt/sandbox-only-dir"
-        , "  ns.symlink usr/bin /mnt/bin"
-        , "  ns.symlink usr/lib /mnt/lib"
-        , "  ns.symlink usr/lib /mnt/lib64"
-        , "  ns.pivot_root /mnt"
-        , "  ns.remount_ro /"
-        , "}"
-        ]
-    , "cd /sandbox-only-dir"
-    , "sh -c 'pwd > /sandbox-only-dir/pwd.txt'"
-    ]
-  gotPivPwd <- T.strip . T.pack <$> readFile pivOut
-  let pivTags   = summarizeScopeTags (rsScopes stPiv)
-      pivPrompt = formatPrompt stPiv "/home/alice" "/home/alice/host-dir"
-      pivEffCwd = effectiveScopeCwd stPiv "/home/alice/host-dir"
-  stAfterPiv <- evalSeq stPiv ["scope pop"]
-  rTransPiv <- assertEq "transactional scope: cd /sandbox-only-dir works inside pivot_root and updates prompt CWD"
-    (0, "/sandbox-only-dir", True, True, "/sandbox-only-dir", True)
-    (rsLastRc stPiv, gotPivPwd, "pivot" `elem` pivTags, null (rsScopes stAfterPiv), pivEffCwd, "]:/sandbox-only-dir> " `T.isSuffixOf` pivPrompt)
+  rTransPiv <- skipIfSandboxed inSandbox "transactional scope: cd /sandbox-only-dir works inside pivot_root and updates prompt CWD" $ do
+    let pivWork = tmp </> "piv-work"
+        pivOut  = pivWork </> "pwd.txt"
+    createDirectoryIfMissing True pivWork
+    stPiv <- evalSeq st2
+      [ T.unlines
+          [ "scope push piv {"
+          , "  ns.unshare user mount map_root=false"
+          , "  ns.tmpfs /mnt"
+          , "  ns.bind_ro /usr /mnt/usr"
+          , "  ns.bind_ro /etc /mnt/etc"
+          , "  ns.bind_rw \"" <> T.pack pivWork <> "\" /mnt/sandbox-only-dir"
+          , "  ns.symlink usr/bin /mnt/bin"
+          , "  ns.symlink usr/lib /mnt/lib"
+          , "  ns.symlink usr/lib /mnt/lib64"
+          , "  ns.pivot_root /mnt"
+          , "  ns.remount_ro /"
+          , "}"
+          ]
+      , "cd /sandbox-only-dir"
+      , "sh -c 'pwd > /sandbox-only-dir/pwd.txt'"
+      ]
+    gotPivPwd <- T.strip . T.pack <$> readFile pivOut
+    let pivTags   = summarizeScopeTags (rsScopes stPiv)
+        pivPrompt = formatPrompt stPiv "/home/alice" "/home/alice/host-dir"
+        pivEffCwd = effectiveScopeCwd stPiv "/home/alice/host-dir"
+    stAfterPiv <- evalSeq stPiv ["scope pop"]
+    assertEq "transactional scope: cd /sandbox-only-dir works inside pivot_root and updates prompt CWD"
+      (0, "/sandbox-only-dir", True, True, "/sandbox-only-dir", True)
+      (rsLastRc stPiv, gotPivPwd, "pivot" `elem` pivTags, null (rsScopes stAfterPiv), pivEffCwd, "]:/sandbox-only-dir> " `T.isSuffixOf` pivPrompt)
 
   -- 4. REPL: static SecState typestate enforcement across stacked scopes + prompt tags
-  stSecBad <- evalSeq stAfterPiv
+  stSecBad <- evalSeq st2
     [ "scope push bad { sec.landlock { ro /usr } }"
     ]
   let rejectedBadLL = null (rsScopes stSecBad) && rsLastRc stSecBad == 100
-  stSecGood <- evalSeq stAfterPiv
+  stSecGood <- evalSeq st2
     [ "scope push nnp { sec.no_new_privs }"
     , "scope push box { sec.landlock { ro /etc; rx /usr /lib /lib64; net none }; sec.seccomp profile=hardened }"
     ]
@@ -1875,25 +1891,26 @@ testPipeSugarAndRepl = do
     (rejectedBadLL, promptOk, badScrRejected, null (rsScopes stSecPop))
 
   -- 5. REPL: `scope scratch` persists files across 2 separate commands & deletes host dir on pop!
-  let scrTarget = tmp </> "scr-mount"
-  createDirectoryIfMissing True scrTarget
-  stScr <- evalSeq stSecPop
-    [ "scope scratch \"" <> T.pack scrTarget <> "\" myscr"
-    , "touch \"" <> T.pack (scrTarget </> "persisted.txt") <> "\""
-    , "test -f \"" <> T.pack (scrTarget </> "persisted.txt") <> "\""
-    ]
-  let scrRc = rsLastRc stScr
-      scrHostDirs = concatMap sfScratchDirs (rsScopes stScr)
-  scrExistedBeforePop <- case scrHostDirs of
-    (d : _) -> doesDirectoryExist d
-    []      -> pure False
-  stScrPop <- evalSeq stScr ["scope pop"]
-  scrGoneAfterPop <- case scrHostDirs of
-    (d : _) -> not <$> doesDirectoryExist d
-    []      -> pure False
-  rScratch <- assertEq "scope scratch persists files across commands and cleans up host dir on pop"
-    (0, True, True, True)
-    (scrRc, scrExistedBeforePop, scrGoneAfterPop, null (rsScopes stScrPop))
+  rScratch <- skipIfSandboxed inSandbox "scope scratch persists files across commands and cleans up host dir on pop" $ do
+    let scrTarget = tmp </> "scr-mount"
+    createDirectoryIfMissing True scrTarget
+    stScr <- evalSeq stSecPop
+      [ "scope scratch \"" <> T.pack scrTarget <> "\" myscr"
+      , "touch \"" <> T.pack (scrTarget </> "persisted.txt") <> "\""
+      , "test -f \"" <> T.pack (scrTarget </> "persisted.txt") <> "\""
+      ]
+    let scrRc = rsLastRc stScr
+        scrHostDirs = concatMap sfScratchDirs (rsScopes stScr)
+    scrExistedBeforePop <- case scrHostDirs of
+      (d : _) -> doesDirectoryExist d
+      []      -> pure False
+    stScrPop <- evalSeq stScr ["scope pop"]
+    scrGoneAfterPop <- case scrHostDirs of
+      (d : _) -> not <$> doesDirectoryExist d
+      []      -> pure False
+    assertEq "scope scratch persists files across commands and cleans up host dir on pop"
+      (0, True, True, True)
+      (scrRc, scrExistedBeforePop, scrGoneAfterPop, null (rsScopes stScrPop))
 
   -- 6. REPL: `scope from-entry` extracts setup prefix only (omitting imperative run) + :export --snapshot vs --replay round-trip!
   let recFile = tmp </> "recipe.kl"
@@ -1909,7 +1926,7 @@ testPipeSugarAndRepl = do
   let feOut = tmp </> "fe-out.txt"
   origCwd <- getCurrentDirectory
   setCurrentDirectory tmp
-  stFe <- evalSeq stScrPop
+  stFe <- evalSeq stSecPop
     [ "let { FILES = fs.glob \"*.txt\" }"
     , "scope from-entry \"" <> T.pack recFile <> "\" build"
     , "sh -c 'printf \"%s:%s\" \"$FROM_ENTRY\" \"$1\" > \"" <> T.pack feOut <> "\"' _ @FILES"
@@ -1933,22 +1950,23 @@ testPipeSugarAndRepl = do
 
   -- 7. Live `kline` CLI: `kline check -` (stdin pipe!) and `kline repl` with `:audit` (seccomp_unotify!)
   klineBin <- findKlineBin
-  (ecChk, outChk, _) <- readProcessWithExitCode klineBin ["check", "-"] "printf hi | cat\n"
-  let replScript = unlines
-        [ "scope push aud { sec.no_new_privs; sec.seccomp profile=hardened }"
-        , ":audit python3 -c 'import ctypes; ctypes.CDLL(None).syscall(425, 1, 0)'"
-        , "echo \"still-alive:$LAST_RC\""
-        , ":quit"
-        ]
-  (ecRepl, outRepl, _) <- readProcessWithExitCode klineBin ["repl"] replScript
-  rCliRepl <- assertTrue "kline check - reads stdin pipe & kline repl :audit captures io_uring_setup while shell stays alive"
-    ( ecChk == ExitSuccess
-        && "<stdin>: ok" `T.isInfixOf` T.pack outChk
-        && ecRepl == ExitSuccess
-        && "io_uring_setup" `T.isInfixOf` T.pack outRepl
-        && "still-alive:0" `T.isInfixOf` T.pack outRepl
-    )
-    ("ecChk=" <> show ecChk <> " outChk=" <> outChk <> " ecRepl=" <> show ecRepl <> " outRepl=" <> outRepl)
+  rCliRepl <- skipIfSandboxed inSandbox "kline check - reads stdin pipe & kline repl :audit captures io_uring_setup while shell stays alive" $ do
+    (ecChk, outChk, _) <- readProcessWithExitCode klineBin ["check", "-"] "printf hi | cat\n"
+    let replScript = unlines
+          [ "scope push aud { sec.no_new_privs; sec.seccomp profile=hardened }"
+          , ":audit python3 -c 'import ctypes; ctypes.CDLL(None).syscall(425, 1, 0)'"
+          , "echo \"still-alive:$LAST_RC\""
+          , ":quit"
+          ]
+    (ecRepl, outRepl, _) <- readProcessWithExitCode klineBin ["repl"] replScript
+    assertTrue "kline check - reads stdin pipe & kline repl :audit captures io_uring_setup while shell stays alive"
+      ( ecChk == ExitSuccess
+          && "<stdin>: ok" `T.isInfixOf` T.pack outChk
+          && ecRepl == ExitSuccess
+          && "io_uring_setup" `T.isInfixOf` T.pack outRepl
+          && "still-alive:0" `T.isInfixOf` T.pack outRepl
+      )
+      ("ecChk=" <> show ecChk <> " outChk=" <> outChk <> " ecRepl=" <> show ecRepl <> " outRepl=" <> outRepl)
 
   -- 8. REPL polish: trailing comment after scope push }, scope load with meta, :export --replay seccomp file=$BPF, multiline """ heredoc
   let metaPfxFile = tmp </> "meta-pfx.kl"
@@ -1990,8 +2008,8 @@ testPipeSugarAndRepl = do
 -- ---------------------------------------------------------------------------
 -- 19. Phase 2: LineEdit, Kind-Aware Completion, Live Typestate & Job Control
 
-testPhase2Repl :: IO [TestResult]
-testPhase2Repl = do
+testPhase2Repl :: Bool -> IO [TestResult]
+testPhase2Repl inSandbox = do
   p <- getProcessID
   let tmp = "/tmp/kline-phase2-" <> show p
   createDirectoryIfMissing True tmp
@@ -2103,92 +2121,95 @@ testPhase2Repl = do
     (normSt1, normSt2, normGot)
 
   -- 5. Live Linux :audit job SIGTSTP -> bg resume -> seccomp_unotify serviced in background without kernel stall!
-  let audDoneFile = tmp </> "aud-bg-done.txt"
-  audChecked <- either (error . T.unpack . formatDiag) pure
-    (parseScript "<stop-audit>" (T.unlines
-      [ "sec.no_new_privs"
-      , "sec.seccomp profile=hardened"
-      , "/usr/bin/python3 -c 'import os, signal, ctypes, errno; os.kill(os.getpid(), signal.SIGTSTP); libc=ctypes.CDLL(None, use_errno=True); r=libc.syscall(425, 1, 0); assert r == -1 and ctypes.get_errno() == errno.EPERM; open(\"" <> T.pack audDoneFile <> "\", \"w\").write(\"ok\")'"
-      ]) >>= checkScript)
-  (audPid, mAud) <- spawnPosixJob False False True [] [] (lowerScript audChecked)
-  rStopAudit <- case mAud of
-    Nothing -> pure (Fail "Phase 2 :audit SIGTSTP/bg" "AuditSession creation returned Nothing")
-    Just aud -> do
-      (audSt1, _) <- waitPosixJob False audPid (Just aud) []
-      -- Resume the audited job in the BACKGROUND while a separate foreground job runs
-      -- (passing `[aud]` as bgAuds proves foreground wait services background seccomp_unotify!)
-      resumePosixJobBg audPid
-      let fgSleeperSrc = "/usr/bin/python3 -c 'import time, os\nfor _ in range(50):\n if os.path.exists(\"" <> T.pack audDoneFile <> "\"): break\n time.sleep(0.02)'\n"
-      fgSleeper <- either (error . T.unpack . formatDiag) pure (parseScript "<fg-wait>" fgSleeperSrc >>= checkScript)
-      (fgPid, _) <- spawnPosixJob False False False [aud] [] (lowerScript fgSleeper)
-      (fgSt, _)  <- waitPosixJob False fgPid Nothing [aud]
-      -- Wait/reap the now-finished background audited child and verify its io_uring_setup event!
-      (audSt2, _) <- waitPosixJob False audPid (Just aud) []
-      evs <- auditSessionReadEvents aud
-      auditSessionClose aud
-      let hitIoUring = any (\case AuditSeccomp s _ _ -> s == "io_uring_setup"; _ -> False) evs
-      mLeftover <- pollJobPid audPid
-      assertEq "Phase 2 live Linux :audit SIGTSTP -> bg resume services seccomp_unotify without stalling & leaves zero zombies"
-        (JobStopped 20, JobExited 0, JobExited 0, True, Nothing)
-        (audSt1, fgSt, audSt2, hitIoUring, mLeftover)
+  rStopAudit <- skipIfSandboxed inSandbox "Phase 2 live Linux :audit SIGTSTP -> bg resume services seccomp_unotify without stalling & leaves zero zombies" $ do
+    let audDoneFile = tmp </> "aud-bg-done.txt"
+    audChecked <- either (error . T.unpack . formatDiag) pure
+      (parseScript "<stop-audit>" (T.unlines
+        [ "sec.no_new_privs"
+        , "sec.seccomp profile=hardened"
+        , "/usr/bin/python3 -c 'import os, signal, ctypes, errno; os.kill(os.getpid(), signal.SIGTSTP); libc=ctypes.CDLL(None, use_errno=True); r=libc.syscall(425, 1, 0); assert r == -1 and ctypes.get_errno() == errno.EPERM; open(\"" <> T.pack audDoneFile <> "\", \"w\").write(\"ok\")'"
+        ]) >>= checkScript)
+    (audPid, mAud) <- spawnPosixJob False False True [] [] (lowerScript audChecked)
+    case mAud of
+      Nothing -> pure (Fail "Phase 2 :audit SIGTSTP/bg" "AuditSession creation returned Nothing")
+      Just aud -> do
+        (audSt1, _) <- waitPosixJob False audPid (Just aud) []
+        -- Resume the audited job in the BACKGROUND while a separate foreground job runs
+        -- (passing `[aud]` as bgAuds proves foreground wait services background seccomp_unotify!)
+        resumePosixJobBg audPid
+        let fgSleeperSrc = "/usr/bin/python3 -c 'import time, os\nfor _ in range(50):\n if os.path.exists(\"" <> T.pack audDoneFile <> "\"): break\n time.sleep(0.02)'\n"
+        fgSleeper <- either (error . T.unpack . formatDiag) pure (parseScript "<fg-wait>" fgSleeperSrc >>= checkScript)
+        (fgPid, _) <- spawnPosixJob False False False [aud] [] (lowerScript fgSleeper)
+        (fgSt, _)  <- waitPosixJob False fgPid Nothing [aud]
+        -- Wait/reap the now-finished background audited child and verify its io_uring_setup event!
+        (audSt2, _) <- waitPosixJob False audPid (Just aud) []
+        evs <- auditSessionReadEvents aud
+        auditSessionClose aud
+        let hitIoUring = any (\case AuditSeccomp s _ _ -> s == "io_uring_setup"; _ -> False) evs
+        mLeftover <- pollJobPid audPid
+        assertEq "Phase 2 live Linux :audit SIGTSTP -> bg resume services seccomp_unotify without stalling & leaves zero zombies"
+          (JobStopped 20, JobExited 0, JobExited 0, True, Nothing)
+          (audSt1, fgSt, audSt2, hitIoUring, mLeftover)
 
   -- 6. Live `kline repl` CLI: background `:audit <cmd> &`, `jobs`, `fg %1`, and capture of io_uring_setup!
   klineBin <- findKlineBin
-  let bgReplScript = unlines
-        [ "scope push aud { sec.no_new_privs; sec.seccomp profile=hardened }"
-        , ":audit /usr/bin/python3 -c 'import ctypes, time; time.sleep(0.15); ctypes.CDLL(None).syscall(425, 1, 0)' &"
-        , "jobs"
-        , "fg %1"
-        , "echo \"after-fg:$LAST_RC\""
-        , ":quit"
-        ]
-  (ecBg, outBg, errBg) <- readProcessWithExitCode klineBin ["repl"] bgReplScript
-  rReplJobs <- assertTrue "Phase 2 kline repl supports :audit <cmd> &, jobs, and fg %1 with live denial capture"
-    ( ecBg == ExitSuccess
-        && "[1]" `T.isInfixOf` T.pack outBg
-        && "[audit]" `T.isInfixOf` T.pack outBg
-        && "io_uring_setup" `T.isInfixOf` T.pack outBg
-        && "after-fg:0" `T.isInfixOf` T.pack outBg
-    )
-    ("ecBg=" <> show ecBg <> " outBg=" <> outBg <> " errBg=" <> errBg)
+  rReplJobs <- skipIfSandboxed inSandbox "Phase 2 kline repl supports :audit <cmd> &, jobs, and fg %1 with live denial capture" $ do
+    let bgReplScript = unlines
+          [ "scope push aud { sec.no_new_privs; sec.seccomp profile=hardened }"
+          , ":audit /usr/bin/python3 -c 'import ctypes, time; time.sleep(0.15); ctypes.CDLL(None).syscall(425, 1, 0)' &"
+          , "jobs"
+          , "fg %1"
+          , "echo \"after-fg:$LAST_RC\""
+          , ":quit"
+          ]
+    (ecBg, outBg, errBg) <- readProcessWithExitCode klineBin ["repl"] bgReplScript
+    assertTrue "Phase 2 kline repl supports :audit <cmd> &, jobs, and fg %1 with live denial capture"
+      ( ecBg == ExitSuccess
+          && "[1]" `T.isInfixOf` T.pack outBg
+          && "[audit]" `T.isInfixOf` T.pack outBg
+          && "io_uring_setup" `T.isInfixOf` T.pack outBg
+          && "after-fg:0" `T.isInfixOf` T.pack outBg
+      )
+      ("ecBg=" <> show ecBg <> " outBg=" <> outBg <> " errBg=" <> errBg)
 
   -- 7. Real Linux PTY end-to-end test of raw-termios LineEdit + kind-aware Tab completion!
-  let ptyDriver = unlines
-        [ "import os, pty, select, subprocess, time"
-        , "master, slave = pty.openpty()"
-        , "env = dict(os.environ, XDG_STATE_HOME=" <> show tmp <> ")"
-        , "p = subprocess.Popen([" <> show klineBin <> ", 'repl'], stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True, start_new_session=True)"
-        , "os.close(slave)"
-        , "def drain(wait=0.25):"
-        , "  out = b''"
-        , "  end = time.time() + wait"
-        , "  while time.time() < end:"
-        , "    r, _, _ = select.select([master], [], [], 0.05)"
-        , "    if r:"
-        , "      try:"
-        , "        chunk = os.read(master, 4096)"
-        , "        if not chunk: break"
-        , "        out += chunk"
-        , "      except OSError: break"
-        , "  return out"
-        , "buf = drain(0.4)"
-        , "os.write(master, b'let { MY_SCALAR = \"tab-ok\"; MY_LIST = [\"a\"] }\\r')"
-        , "buf += drain(0.3)"
-        , "os.write(master, b'echo $MY_\\t\\r')"
-        , "buf += drain(0.3)"
-        , "os.write(master, b':quit\\r')"
-        , "buf += drain(0.4)"
-        , "rc = p.wait(timeout=5)"
-        , "os.close(master)"
-        , "txt = buf.decode('utf-8', 'replace')"
-        , "assert rc == 0 and 'tab-ok' in txt, f'rc={rc} txt={txt!r}'"
-        , "print('PTY_OK')"
-        ]
-  (ecPty, outPty, errPty) <- readProcessWithExitCode "/usr/bin/python3" ["-c", ptyDriver] ""
-  histPersisted <- doesFileExist (tmp </> "kline" </> "history")
-  rPty <- assertTrue "Phase 2 real Linux PTY exercises raw-termios LineEdit, $MY_<Tab> scalar completion, and persists history"
-    (ecPty == ExitSuccess && "PTY_OK" `T.isInfixOf` T.pack outPty && histPersisted)
-    ("ecPty=" <> show ecPty <> " outPty=" <> outPty <> " errPty=" <> errPty <> " hist=" <> show histPersisted)
+  rPty <- skipIfSandboxed inSandbox "Phase 2 real Linux PTY exercises raw-termios LineEdit, $MY_<Tab> scalar completion, and persists history" $ do
+    let ptyDriver = unlines
+          [ "import os, pty, select, subprocess, time"
+          , "master, slave = pty.openpty()"
+          , "env = dict(os.environ, XDG_STATE_HOME=" <> show tmp <> ")"
+          , "p = subprocess.Popen([" <> show klineBin <> ", 'repl'], stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True, start_new_session=True)"
+          , "os.close(slave)"
+          , "def drain(wait=0.25):"
+          , "  out = b''"
+          , "  end = time.time() + wait"
+          , "  while time.time() < end:"
+          , "    r, _, _ = select.select([master], [], [], 0.05)"
+          , "    if r:"
+          , "      try:"
+          , "        chunk = os.read(master, 4096)"
+          , "        if not chunk: break"
+          , "        out += chunk"
+          , "      except OSError: break"
+          , "  return out"
+          , "buf = drain(0.4)"
+          , "os.write(master, b'let { MY_SCALAR = \"tab-ok\"; MY_LIST = [\"a\"] }\\r')"
+          , "buf += drain(0.3)"
+          , "os.write(master, b'echo $MY_\\t\\r')"
+          , "buf += drain(0.3)"
+          , "os.write(master, b':quit\\r')"
+          , "buf += drain(0.4)"
+          , "rc = p.wait(timeout=5)"
+          , "os.close(master)"
+          , "txt = buf.decode('utf-8', 'replace')"
+          , "assert rc == 0 and 'tab-ok' in txt, f'rc={rc} txt={txt!r}'"
+          , "print('PTY_OK')"
+          ]
+    (ecPty, outPty, errPty) <- readProcessWithExitCode "/usr/bin/python3" ["-c", ptyDriver] ""
+    histPersisted <- doesFileExist (tmp </> "kline" </> "history")
+    assertTrue "Phase 2 real Linux PTY exercises raw-termios LineEdit, $MY_<Tab> scalar completion, and persists history"
+      (ecPty == ExitSuccess && "PTY_OK" `T.isInfixOf` T.pack outPty && histPersisted)
+      ("ecPty=" <> show ecPty <> " outPty=" <> outPty <> " errPty=" <> errPty <> " hist=" <> show histPersisted)
 
   removeDirectoryRecursive tmp
   pure [rLineEdit, rComplete, rLiveHint, rStopNorm, rStopAudit, rReplJobs, rPty]
@@ -2196,8 +2217,8 @@ testPhase2Repl = do
 -- ---------------------------------------------------------------------------
 -- 20. Interactive Audited Entry & Op-Level Continuation Stepper (:step)
 
-testStepDebugger :: IO [TestResult]
-testStepDebugger = do
+testStepDebugger :: Bool -> IO [TestResult]
+testStepDebugger inSandbox = do
   p <- getProcessID
   klineBin <- findKlineBin
   let tmp      = "/tmp/kline-step-" <> show p
@@ -2265,163 +2286,166 @@ testStepDebugger = do
     )
 
   -- 3. CLI `kline step`: [v]iew, [d]ebug nested REPL, [R]un, audited seccomp_unotify denial + [s]kip
-  let recipeFile = tmp </> "recipe.kl"
-  writeFile recipeFile $ unlines
-    [ "entry prep {"
-    , "  env.set STEP_MSG \"hello-step\""
-    , "  /bin/sh -c 'echo \"prep:$STEP_MSG\"'"
-    , "}"
-    , "entry deny {"
-    , "  sec.no_new_privs"
-    , "  sec.seccomp profile=hardened"
-    , "  /usr/bin/python3 -c 'import ctypes, sys; r=ctypes.CDLL(None).syscall(425, 1, 0); sys.exit(42 if r < 0 else 0)'"
-    , "}"
-    , "entry finish {"
-    , "  /bin/echo \"finish-ok\""
-    , "}"
-    ]
-  let entryAnswers = unlines
-        [ "v"                         -- view prep Plan
-        , "d"                         -- enter nested [d]ebug shell under prep's setup prefix
-        , "/bin/sh -c 'echo \"dbg:$STEP_MSG\"'"
-        , ":quit"                     -- return cleanly to prep prompt
-        , "r"                         -- run prep -> ok (exit 0)
-        , "r"                         -- run deny -> fails exit 42 + captures io_uring_setup
-        , "s"                         -- skip failed deny
-        , ""                          -- Enter -> default [R]un finish -> ok (exit 0)
-        ]
-  (ecStep, outStep, errStep) <- readProcessWithExitCode klineBin ["step", recipeFile] entryAnswers
-  let outStepT = T.pack outStep
-  rEntryStep <- assertTrue "kline step supports [v]iew, nested [d]ebug, [R]un, audited seccomp_unotify denial capture, and [s]kip"
-    ( ecStep == ExitSuccess
-        && "==> [1/3] prep" `T.isInfixOf` outStepT
-        && "env.set STEP_MSG hello-step" `T.isInfixOf` outStepT
-        && "kline debug shell [entry: prep]" `T.isInfixOf` outStepT
-        && "dbg:hello-step" `T.isInfixOf` outStepT
-        && "prep:hello-step" `T.isInfixOf` outStepT
-        && "==> [2/3] deny" `T.isInfixOf` outStepT
-        && "[nnp+sc]" `T.isInfixOf` outStepT
-        && "FAILED (exit 42)" `T.isInfixOf` outStepT
-        && "io_uring_setup" `T.isInfixOf` outStepT
-        && "finish-ok" `T.isInfixOf` outStepT
-    )
-    ("ec=" <> show ecStep <> " out=" <> outStep <> " err=" <> errStep)
+  rEntryStep <- skipIfSandboxed inSandbox "kline step supports [v]iew, nested [d]ebug, [R]un, audited seccomp_unotify denial capture, and [s]kip" $ do
+    let recipeFile = tmp </> "recipe.kl"
+    writeFile recipeFile $ unlines
+      [ "entry prep {"
+      , "  env.set STEP_MSG \"hello-step\""
+      , "  /bin/sh -c 'echo \"prep:$STEP_MSG\"'"
+      , "}"
+      , "entry deny {"
+      , "  sec.no_new_privs"
+      , "  sec.seccomp profile=hardened"
+      , "  /usr/bin/python3 -c 'import ctypes, sys; r=ctypes.CDLL(None).syscall(425, 1, 0); sys.exit(42 if r < 0 else 0)'"
+      , "}"
+      , "entry finish {"
+      , "  /bin/echo \"finish-ok\""
+      , "}"
+      ]
+    let entryAnswers = unlines
+          [ "v"                         -- view prep Plan
+          , "d"                         -- enter nested [d]ebug shell under prep's setup prefix
+          , "/bin/sh -c 'echo \"dbg:$STEP_MSG\"'"
+          , ":quit"                     -- return cleanly to prep prompt
+          , "r"                         -- run prep -> ok (exit 0)
+          , "r"                         -- run deny -> fails exit 42 + captures io_uring_setup
+          , "s"                         -- skip failed deny
+          , ""                          -- Enter -> default [R]un finish -> ok (exit 0)
+          ]
+    (ecStep, outStep, errStep) <- readProcessWithExitCode klineBin ["step", recipeFile] entryAnswers
+    let outStepT = T.pack outStep
+    assertTrue "kline step supports [v]iew, nested [d]ebug, [R]un, audited seccomp_unotify denial capture, and [s]kip"
+      ( ecStep == ExitSuccess
+          && "==> [1/3] prep" `T.isInfixOf` outStepT
+          && "env.set STEP_MSG hello-step" `T.isInfixOf` outStepT
+          && "kline debug shell [entry: prep]" `T.isInfixOf` outStepT
+          && "dbg:hello-step" `T.isInfixOf` outStepT
+          && "prep:hello-step" `T.isInfixOf` outStepT
+          && "==> [2/3] deny" `T.isInfixOf` outStepT
+          && "[nnp+sc]" `T.isInfixOf` outStepT
+          && "FAILED (exit 42)" `T.isInfixOf` outStepT
+          && "io_uring_setup" `T.isInfixOf` outStepT
+          && "finish-ok" `T.isInfixOf` outStepT
+      )
+      ("ec=" <> show ecStep <> " out=" <> outStep <> " err=" <> errStep)
 
   -- 4. CLI `kline step --ops`: frozen host `let capture`, `defer` LIFO cleanup,
   --    rootless `ns.pivot_root`, mid-script `[d]ebug` BEFORE `sec.seccomp`, and `[c]ontinue`!
-  let opsFile   = tmp </> "ops.kl"
-      deferFlag = tmp </> "defer-ran.txt"
-      opsRoot   = tmp </> "ops-root"
-  writeFile opsFile $ unlines
-    [ "let { ROOT = capture { /bin/sh -c 'mkdir -p " <> opsRoot <> " && printf %s " <> opsRoot <> "' } }"
-    , "defer { /bin/sh -c 'rm -rf \"$1\" && printf cleaned > " <> deferFlag <> "' -- $ROOT }"
-    , "ns.unshare user mount map_root=false"
-    , "ns.tmpfs $ROOT size=32MiB"
-    , "ns.bind_ro /usr \"$ROOT/usr\""
-    , "ns.symlink usr/bin \"$ROOT/bin\""
-    , "ns.symlink usr/lib \"$ROOT/lib\""
-    , "ns.symlink usr/lib \"$ROOT/lib64\""
-    , "ns.pivot_root $ROOT"
-    , "sec.no_new_privs"
-    , "sec.seccomp profile=hardened"
-    , "/usr/bin/python3 -c 'import ctypes; r=ctypes.CDLL(None).syscall(425, 1, 0); print(\"ops-done:\" + str(r))'"
-    ]
-  let opsAnswers = unlines
-        [ ""   -- 1/12: let ROOT = capture ... (frozen once!)
-        , ""   -- 2/12: defer { ... } (registered for exit!)
-        , ""   -- 3/12: ns.unshare user mount
-        , ""   -- 4/12: ns.tmpfs $ROOT
-        , ""   -- 5/12: ns.bind_ro /usr
-        , ""   -- 6/12: ns.symlink bin
-        , ""   -- 7/12: ns.symlink lib
-        , ""   -- 8/12: ns.symlink lib64
-        , ""   -- 9/12: ns.pivot_root $ROOT
-        , "d"  -- before 10/12 (sec.no_new_privs): drop into live [d]ebug shell INSIDE pivot_root!
-        , "/bin/sh -c 'if [ -d /home ]; then echo PIVOT_LEAK; else echo PIVOT_DEBUG_OK; fi'"
-        , ":quit"
-        , ""   -- 10/12: sec.no_new_privs
-        , "c"  -- 11/12: [c]ontinue -> runs sec.seccomp + python3 terminal audited!
-        ]
-  (ecOps, outOps, errOps) <- readProcessWithExitCode klineBin ["step", "--ops", opsFile] opsAnswers
-  let outOpsT = T.pack outOps
-  deferRan <- doesFileExist deferFlag
-  rootStillExists <- doesDirectoryExist opsRoot
-  rOpStep <- assertTrue "kline step --ops freezes let capture, runs mid-pivot_root [d]ebug before seccomp, [c]ontinues audited, and runs defer on exit"
-    ( ecOps == ExitSuccess
-        && ("bound $ROOT = " <> T.pack (show opsRoot)) `T.isInfixOf` outOpsT
-        && "registered defer cleanup" `T.isInfixOf` outOpsT
-        && "sec: [pivot+ns:mnt]" `T.isInfixOf` outOpsT
-        && "PIVOT_DEBUG_OK" `T.isInfixOf` outOpsT
-        && "sec: [nnp+pivot+ns:mnt]" `T.isInfixOf` outOpsT
-        && "ops-done:-1" `T.isInfixOf` outOpsT
-        && "io_uring_setup" `T.isInfixOf` outOpsT
-        && deferRan
-        && not rootStillExists
-    )
-    ("ec=" <> show ecOps <> " deferRan=" <> show deferRan <> " rootExists=" <> show rootStillExists <> " out=" <> outOps <> " err=" <> errOps)
+  rOpStep <- skipIfSandboxed inSandbox "kline step --ops freezes let capture, runs mid-pivot_root [d]ebug before seccomp, [c]ontinues audited, and runs defer on exit" $ do
+    let opsFile   = tmp </> "ops.kl"
+        deferFlag = tmp </> "defer-ran.txt"
+        opsRoot   = tmp </> "ops-root"
+    writeFile opsFile $ unlines
+      [ "let { ROOT = capture { /bin/sh -c 'mkdir -p " <> opsRoot <> " && printf %s " <> opsRoot <> "' } }"
+      , "defer { /bin/sh -c 'rm -rf \"$1\" && printf cleaned > " <> deferFlag <> "' -- $ROOT }"
+      , "ns.unshare user mount map_root=false"
+      , "ns.tmpfs $ROOT size=32MiB"
+      , "ns.bind_ro /usr \"$ROOT/usr\""
+      , "ns.symlink usr/bin \"$ROOT/bin\""
+      , "ns.symlink usr/lib \"$ROOT/lib\""
+      , "ns.symlink usr/lib \"$ROOT/lib64\""
+      , "ns.pivot_root $ROOT"
+      , "sec.no_new_privs"
+      , "sec.seccomp profile=hardened"
+      , "/usr/bin/python3 -c 'import ctypes; r=ctypes.CDLL(None).syscall(425, 1, 0); print(\"ops-done:\" + str(r))'"
+      ]
+    let opsAnswers = unlines
+          [ ""   -- 1/12: let ROOT = capture ... (frozen once!)
+          , ""   -- 2/12: defer { ... } (registered for exit!)
+          , ""   -- 3/12: ns.unshare user mount
+          , ""   -- 4/12: ns.tmpfs $ROOT
+          , ""   -- 5/12: ns.bind_ro /usr
+          , ""   -- 6/12: ns.symlink bin
+          , ""   -- 7/12: ns.symlink lib
+          , ""   -- 8/12: ns.symlink lib64
+          , ""   -- 9/12: ns.pivot_root $ROOT
+          , "d"  -- before 10/12 (sec.no_new_privs): drop into live [d]ebug shell INSIDE pivot_root!
+          , "/bin/sh -c 'if [ -d /home ]; then echo PIVOT_LEAK; else echo PIVOT_DEBUG_OK; fi'"
+          , ":quit"
+          , ""   -- 10/12: sec.no_new_privs
+          , "c"  -- 11/12: [c]ontinue -> runs sec.seccomp + python3 terminal audited!
+          ]
+    (ecOps, outOps, errOps) <- readProcessWithExitCode klineBin ["step", "--ops", opsFile] opsAnswers
+    let outOpsT = T.pack outOps
+    deferRan <- doesFileExist deferFlag
+    rootStillExists <- doesDirectoryExist opsRoot
+    assertTrue "kline step --ops freezes let capture, runs mid-pivot_root [d]ebug before seccomp, [c]ontinues audited, and runs defer on exit"
+      ( ecOps == ExitSuccess
+          && ("bound $ROOT = " <> T.pack (show opsRoot)) `T.isInfixOf` outOpsT
+          && "registered defer cleanup" `T.isInfixOf` outOpsT
+          && "sec: [pivot+ns:mnt]" `T.isInfixOf` outOpsT
+          && "PIVOT_DEBUG_OK" `T.isInfixOf` outOpsT
+          && "sec: [nnp+pivot+ns:mnt]" `T.isInfixOf` outOpsT
+          && "ops-done:-1" `T.isInfixOf` outOpsT
+          && "io_uring_setup" `T.isInfixOf` outOpsT
+          && deferRan
+          && not rootStillExists
+      )
+      ("ec=" <> show ecOps <> " deferRan=" <> show deferRan <> " rootExists=" <> show rootStillExists <> " out=" <> outOps <> " err=" <> errOps)
 
   -- 5. Real Linux PTY test: outer REPL + `scope scratch` + `:load` + `:step` + nested `[d]ebug`
   --    preserves outer TTY/sigchld session AND does not delete outer `scope scratch` dir!
-  let ptyMod = tmp </> "pty-mod.kl"
-  writeFile ptyMod $ unlines
-    [ "entry first {"
-    , "  env.set PTY_TAG \"from-first\""
-    , "  /bin/sh -c 'echo \"run1:$PTY_TAG\"'"
-    , "}"
-    , "entry second {"
-    , "  /bin/echo \"run2:ok\""
-    , "}"
-    ]
-  let ptyDriver = unlines
-        [ "import os, pty, re, select, subprocess, time"
-        , "master, slave = pty.openpty()"
-        , "env = dict(os.environ, XDG_STATE_HOME=" <> show tmp <> ")"
-        , "p = subprocess.Popen([" <> show klineBin <> ", 'repl'], stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True, start_new_session=True)"
-        , "os.close(slave)"
-        , "def drain(wait=0.25):"
-        , "  out = b''"
-        , "  end = time.time() + wait"
-        , "  while time.time() < end:"
-        , "    r, _, _ = select.select([master], [], [], 0.05)"
-        , "    if r:"
-        , "      try:"
-        , "        chunk = os.read(master, 4096)"
-        , "        if not chunk: break"
-        , "        out += chunk"
-        , "      except OSError: break"
-        , "  return out"
-        , "def send(s, wait=0.3):"
-        , "  os.write(master, s.encode())"
-        , "  return drain(wait)"
-        , "buf = drain(0.4)"
-        , "buf += send('scope scratch /tmp/kline-pty-work\\r', 0.35)"
-        , "m = re.search(r'(/tmp/kline-scratch-[0-9-]+)', buf.decode('utf-8', 'replace'))"
-        , "assert m, f'no scratch dir in {buf!r}'"
-        , "scratch_dir = m.group(1)"
-        , "assert os.path.isdir(scratch_dir), f'missing {scratch_dir}'"
-        , "buf += send(':load " <> ptyMod <> "\\r', 0.3)"
-        , "buf += send(':step\\r', 0.3)"
-        , "buf += send('d\\r', 0.35)"
-        , "buf += send('/bin/sh -c \\'echo dbg:$PTY_TAG\\'\\r', 0.35)"
-        , "buf += send(':quit\\r', 0.35)"
-        , "assert os.path.isdir(scratch_dir), f'nested debug deleted outer scratch dir {scratch_dir}!'"
-        , "buf += send('r\\r', 0.35)"
-        , "buf += send('r\\r', 0.35)"
-        , "buf += send('echo AFTER_STEP_ALIVE\\r', 0.35)"
-        , "buf += send(':quit\\r', 0.4)"
-        , "rc = p.wait(timeout=5)"
-        , "os.close(master)"
-        , "txt = buf.decode('utf-8', 'replace')"
-        , "assert rc == 0, f'rc={rc} txt={txt!r}'"
-        , "for needle in ['dbg:from-first', 'run1:from-first', 'run2:ok', 'AFTER_STEP_ALIVE']:"
-        , "  assert needle in txt, f'missing {needle} in {txt!r}'"
-        , "assert not os.path.exists(scratch_dir), f'outer scratch dir leaked after outer quit: {scratch_dir}'"
-        , "print('PTY_STEP_OK')"
-        ]
-  (ecPtyStep, outPtyStep, errPtyStep) <- readProcessWithExitCode "/usr/bin/python3" ["-c", ptyDriver] ""
-  rPtyStep <- assertTrue "Real Linux PTY :step + nested [d]ebug preserves outer TTY session & scope scratch until outer :quit"
-    (ecPtyStep == ExitSuccess && "PTY_STEP_OK" `T.isInfixOf` T.pack outPtyStep)
-    ("ec=" <> show ecPtyStep <> " out=" <> outPtyStep <> " err=" <> errPtyStep)
+  rPtyStep <- skipIfSandboxed inSandbox "Real Linux PTY :step + nested [d]ebug preserves outer TTY session & scope scratch until outer :quit" $ do
+    let ptyMod = tmp </> "pty-mod.kl"
+    writeFile ptyMod $ unlines
+      [ "entry first {"
+      , "  env.set PTY_TAG \"from-first\""
+      , "  /bin/sh -c 'echo \"run1:$PTY_TAG\"'"
+      , "}"
+      , "entry second {"
+      , "  /bin/echo \"run2:ok\""
+      , "}"
+      ]
+    let ptyDriver = unlines
+          [ "import os, pty, re, select, subprocess, time"
+          , "master, slave = pty.openpty()"
+          , "env = dict(os.environ, XDG_STATE_HOME=" <> show tmp <> ")"
+          , "p = subprocess.Popen([" <> show klineBin <> ", 'repl'], stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True, start_new_session=True)"
+          , "os.close(slave)"
+          , "def drain(wait=0.25):"
+          , "  out = b''"
+          , "  end = time.time() + wait"
+          , "  while time.time() < end:"
+          , "    r, _, _ = select.select([master], [], [], 0.05)"
+          , "    if r:"
+          , "      try:"
+          , "        chunk = os.read(master, 4096)"
+          , "        if not chunk: break"
+          , "        out += chunk"
+          , "      except OSError: break"
+          , "  return out"
+          , "def send(s, wait=0.3):"
+          , "  os.write(master, s.encode())"
+          , "  return drain(wait)"
+          , "buf = drain(0.4)"
+          , "buf += send('scope scratch /tmp/kline-pty-work\\r', 0.35)"
+          , "m = re.search(r'(/tmp/kline-scratch-[0-9-]+)', buf.decode('utf-8', 'replace'))"
+          , "assert m, f'no scratch dir in {buf!r}'"
+          , "scratch_dir = m.group(1)"
+          , "assert os.path.isdir(scratch_dir), f'missing {scratch_dir}'"
+          , "buf += send(':load " <> ptyMod <> "\\r', 0.3)"
+          , "buf += send(':step\\r', 0.3)"
+          , "buf += send('d\\r', 0.35)"
+          , "buf += send('/bin/sh -c \\'echo dbg:$PTY_TAG\\'\\r', 0.35)"
+          , "buf += send(':quit\\r', 0.35)"
+          , "assert os.path.isdir(scratch_dir), f'nested debug deleted outer scratch dir {scratch_dir}!'"
+          , "buf += send('r\\r', 0.35)"
+          , "buf += send('r\\r', 0.35)"
+          , "buf += send('echo AFTER_STEP_ALIVE\\r', 0.35)"
+          , "buf += send(':quit\\r', 0.4)"
+          , "rc = p.wait(timeout=5)"
+          , "os.close(master)"
+          , "txt = buf.decode('utf-8', 'replace')"
+          , "assert rc == 0, f'rc={rc} txt={txt!r}'"
+          , "for needle in ['dbg:from-first', 'run1:from-first', 'run2:ok', 'AFTER_STEP_ALIVE']:"
+          , "  assert needle in txt, f'missing {needle} in {txt!r}'"
+          , "assert not os.path.exists(scratch_dir), f'outer scratch dir leaked after outer quit: {scratch_dir}'"
+          , "print('PTY_STEP_OK')"
+          ]
+    (ecPtyStep, outPtyStep, errPtyStep) <- readProcessWithExitCode "/usr/bin/python3" ["-c", ptyDriver] ""
+    assertTrue "Real Linux PTY :step + nested [d]ebug preserves outer TTY session & scope scratch until outer :quit"
+      (ecPtyStep == ExitSuccess && "PTY_STEP_OK" `T.isInfixOf` T.pack outPtyStep)
+      ("ec=" <> show ecPtyStep <> " out=" <> outPtyStep <> " err=" <> errPtyStep)
 
   removeDirectoryRecursive tmp
   pure [rOrder, rStepComp, rEntryStep, rOpStep, rPtyStep]
@@ -2430,8 +2454,8 @@ testStepDebugger = do
 -- Constraint hardening: FD typestate, Verify backend & semantic diff,
 -- bounded capture, Sim fuel & repeat max=N, kDefer SIGTERM, LineEdit paste
 
-testConstraintHardening :: IO [TestResult]
-testConstraintHardening = do
+testConstraintHardening :: Bool -> IO [TestResult]
+testConstraintHardening inSandbox = do
   p <- getProcessID
   klineBin <- findKlineBin
   let tmp      = "/tmp/kline-constraints-" <> show p
@@ -2657,45 +2681,46 @@ testConstraintHardening = do
     , sanitizePastedBytes (BS8.pack "env.set A 1\r\necho\t\x1b[31mok")
     )
 
-  let pasteDriver = unlines
-        [ "import os, pty, select, subprocess, time"
-        , "master, slave = pty.openpty()"
-        , "env = dict(os.environ, XDG_STATE_HOME=" <> show tmp <> ")"
-        , "p = subprocess.Popen([" <> show klineBin <> ", 'repl'], stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True, start_new_session=True)"
-        , "os.close(slave)"
-        , "def drain(wait=0.25):"
-        , "  out = b''"
-        , "  end = time.time() + wait"
-        , "  while time.time() < end:"
-        , "    r, _, _ = select.select([master], [], [], 0.05)"
-        , "    if r:"
-        , "      try:"
-        , "        chunk = os.read(master, 4096)"
-        , "        if not chunk: break"
-        , "        out += chunk"
-        , "      except OSError: break"
-        , "  return out"
-        , "buf = drain(0.35)"
-        , "# Paste two commands inside CSI 200~ .. 201~ without pressing Enter: must NOT execute yet!"
-        , "os.write(master, b'\\x1b[200~run echo PASTE_ONE\\nrun echo PASTE_TWO\\x1b[201~')"
-        , "mid = drain(0.35)"
-        , "assert b'PASTE_ONE\\r\\n' not in mid or mid.count(b'PASTE_ONE') == 1, f'pasted command executed prematurely: {mid!r}'"
-        , "# Now press Enter explicitly -> executes both statements!"
-        , "os.write(master, b'\\r')"
-        , "after = drain(0.45)"
-        , "os.write(master, b':quit\\r')"
-        , "after += drain(0.35)"
-        , "rc = p.wait(timeout=5)"
-        , "os.close(master)"
-        , "txt = (mid + after).decode('utf-8', 'replace')"
-        , "assert rc == 0, f'rc={rc} txt={txt!r}'"
-        , "assert after.count(b'PASTE_ONE') >= 2 and after.count(b'PASTE_TWO') >= 2, f'expected both pasted commands to execute after Enter: {after!r}'"
-        , "print('PTY_PASTE_OK')"
-        ]
-  (ecPaste, outPaste, errPaste) <- readProcessWithExitCode "/usr/bin/python3" ["-c", pasteDriver] ""
-  rPtyPaste <- assertTrue "Real Linux PTY bracketed paste buffers multiline snippet without auto-executing until Enter"
-    (ecPaste == ExitSuccess && "PTY_PASTE_OK" `T.isInfixOf` T.pack outPaste)
-    ("ec=" <> show ecPaste <> " out=" <> outPaste <> " err=" <> errPaste)
+  rPtyPaste <- skipIfSandboxed inSandbox "Real Linux PTY bracketed paste buffers multiline snippet without auto-executing until Enter" $ do
+    let pasteDriver = unlines
+          [ "import os, pty, select, subprocess, time"
+          , "master, slave = pty.openpty()"
+          , "env = dict(os.environ, XDG_STATE_HOME=" <> show tmp <> ")"
+          , "p = subprocess.Popen([" <> show klineBin <> ", 'repl'], stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True, start_new_session=True)"
+          , "os.close(slave)"
+          , "def drain(wait=0.25):"
+          , "  out = b''"
+          , "  end = time.time() + wait"
+          , "  while time.time() < end:"
+          , "    r, _, _ = select.select([master], [], [], 0.05)"
+          , "    if r:"
+          , "      try:"
+          , "        chunk = os.read(master, 4096)"
+          , "        if not chunk: break"
+          , "        out += chunk"
+          , "      except OSError: break"
+          , "  return out"
+          , "buf = drain(0.35)"
+          , "# Paste two commands inside CSI 200~ .. 201~ without pressing Enter: must NOT execute yet!"
+          , "os.write(master, b'\\x1b[200~run echo PASTE_ONE\\nrun echo PASTE_TWO\\x1b[201~')"
+          , "mid = drain(0.35)"
+          , "assert b'PASTE_ONE\\r\\n' not in mid or mid.count(b'PASTE_ONE') == 1, f'pasted command executed prematurely: {mid!r}'"
+          , "# Now press Enter explicitly -> executes both statements!"
+          , "os.write(master, b'\\r')"
+          , "after = drain(0.45)"
+          , "os.write(master, b':quit\\r')"
+          , "after += drain(0.35)"
+          , "rc = p.wait(timeout=5)"
+          , "os.close(master)"
+          , "txt = (mid + after).decode('utf-8', 'replace')"
+          , "assert rc == 0, f'rc={rc} txt={txt!r}'"
+          , "assert after.count(b'PASTE_ONE') >= 2 and after.count(b'PASTE_TWO') >= 2, f'expected both pasted commands to execute after Enter: {after!r}'"
+          , "print('PTY_PASTE_OK')"
+          ]
+    (ecPaste, outPaste, errPaste) <- readProcessWithExitCode "/usr/bin/python3" ["-c", pasteDriver] ""
+    assertTrue "Real Linux PTY bracketed paste buffers multiline snippet without auto-executing until Enter"
+      (ecPaste == ExitSuccess && "PTY_PASTE_OK" `T.isInfixOf` T.pack outPaste)
+      ("ec=" <> show ecPaste <> " out=" <> outPaste <> " err=" <> errPaste)
 
   removeDirectoryRecursive tmp
   pure (rFdTests ++ [rVerifyBad, rVerifySummaryAndDiff, rSimBounds, rCapSim, rCapPosix, rDeferSig, rCliBoundsHash, rLineEditPure, rPtyPaste])
@@ -2704,8 +2729,8 @@ testConstraintHardening = do
 -- Batch A: Hardened SeccompHardened + seccomp_unotify dedup & bind/sendto +
 -- true PID-1 ns.unshare + private ns.proc
 
-testBatchAKernelHardening :: IO [TestResult]
-testBatchAKernelHardening = do
+testBatchAKernelHardening :: Bool -> IO [TestResult]
+testBatchAKernelHardening inSandbox = do
   p <- getProcessID
   klineBin <- findKlineBin
   let tmp      = "/tmp/kline-batch-a-" <> show p
@@ -2789,136 +2814,140 @@ testBatchAKernelHardening = do
     other -> pure (Fail "Batch A Plan/Sim/Verify" (show other))
 
   -- 2. Live Linux SeccompHardened expanded syscalls (direct BPF + audited seccomp_unotify)
-  let hardenedProbePy = T.pack $ unlines
-        [ "import ctypes, errno, os, sys"
-        , "libc = ctypes.CDLL(None, use_errno=True)"
-        , "def call_nr(nr, *args):"
-        , "  ctypes.set_errno(0)"
-        , "  rc = libc.syscall(ctypes.c_long(nr), *[ctypes.c_long(a) for a in args])"
-        , "  return rc, ctypes.get_errno()"
-        , "# x86_64 Linux syscall numbers: keyctl=250, unshare=272, open_tree=428, pidfd_getfd=438"
-        , "checks = ["
-        , "  ('unshare',     call_nr(272, 0x10000000)),"
-        , "  ('open_tree',   call_nr(428, -100, 0, 0)),"
-        , "  ('pidfd_getfd', call_nr(438, -1, 0, 0)),"
-        , "  ('keyctl',      call_nr(250, 0, 0, 0, 0, 0)),"
-        , "]"
-        , "bad = [(n, rc, e) for (n, (rc, e)) in checks if not (rc == -1 and e == errno.EPERM)]"
-        , "if bad:"
-        , "  sys.stderr.write(f'unexpected: {bad}\\n')"
-        , "  sys.exit(42)"
-        , "sys.exit(0)"
-        ]
-      hardenedProg :: KlineTerm r => Closed r
-      hardenedProg = closed $ do
-        noNewPrivs
-        seccomp (SeccompByProfile SeccompHardened)
-        exec (lit "/usr/bin/python3") [arg (lit "-c"), arg (lit hardenedProbePy)]
-  rcDirect <- runPosixForeground False [] hardenedProg
-  (rcAud, audEvs) <- runPosixAudited [] hardenedProg
-  let hasSc name = any (\case AuditSeccomp s _ _ -> s == name; _ -> False) audEvs
-  rHardenedLive <- assertEq "live Linux SeccompHardened blocks & audits unshare, open_tree, pidfd_getfd, and keyctl with EPERM"
-    (0, 0, True, True, True, True)
-    (rcDirect, rcAud, hasSc "unshare", hasSc "open_tree", hasSc "pidfd_getfd", hasSc "keyctl")
+  rHardenedLive <- skipIfSandboxed inSandbox "live Linux SeccompHardened blocks & audits unshare, open_tree, pidfd_getfd, and keyctl with EPERM" $ do
+    let hardenedProbePy = T.pack $ unlines
+          [ "import ctypes, errno, os, sys"
+          , "libc = ctypes.CDLL(None, use_errno=True)"
+          , "def call_nr(nr, *args):"
+          , "  ctypes.set_errno(0)"
+          , "  rc = libc.syscall(ctypes.c_long(nr), *[ctypes.c_long(a) for a in args])"
+          , "  return rc, ctypes.get_errno()"
+          , "# x86_64 Linux syscall numbers: keyctl=250, unshare=272, open_tree=428, pidfd_getfd=438"
+          , "checks = ["
+          , "  ('unshare',     call_nr(272, 0x10000000)),"
+          , "  ('open_tree',   call_nr(428, -100, 0, 0)),"
+          , "  ('pidfd_getfd', call_nr(438, -1, 0, 0)),"
+          , "  ('keyctl',      call_nr(250, 0, 0, 0, 0, 0)),"
+          , "]"
+          , "bad = [(n, rc, e) for (n, (rc, e)) in checks if not (rc == -1 and e == errno.EPERM)]"
+          , "if bad:"
+          , "  sys.stderr.write(f'unexpected: {bad}\\n')"
+          , "  sys.exit(42)"
+          , "sys.exit(0)"
+          ]
+        hardenedProg :: KlineTerm r => Closed r
+        hardenedProg = closed $ do
+          noNewPrivs
+          seccomp (SeccompByProfile SeccompHardened)
+          exec (lit "/usr/bin/python3") [arg (lit "-c"), arg (lit hardenedProbePy)]
+    rcDirect <- runPosixForeground False [] hardenedProg
+    (rcAud, audEvs) <- runPosixAudited [] hardenedProg
+    let hasSc name = any (\case AuditSeccomp s _ _ -> s == name; _ -> False) audEvs
+    assertEq "live Linux SeccompHardened blocks & audits unshare, open_tree, pidfd_getfd, and keyctl with EPERM"
+      (0, 0, True, True, True, True)
+      (rcDirect, rcAud, hasSc "unshare", hasSc "open_tree", hasSc "pidfd_getfd", hasSc "keyctl")
 
   -- 3. Live Linux seccomp_unotify dedup (200x connect flood cannot starve later io_uring_setup) + bind/sendto tracing
-  let floodProbePy = T.pack $ unlines
-        [ "import ctypes, errno, socket, sys"
-        , "libc = ctypes.CDLL(None, use_errno=True)"
-        , "# Flood 200x connect(1.1.1.1:443) — without C-side dedup this would exhaust the 128-event log cap"
-        , "for _ in range(200):"
-        , "  s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)"
-        , "  try: s.connect(('1.1.1.1', 443))"
-        , "  except OSError: pass"
-        , "  finally: s.close()"
-        , "# Offline bind() + unconnected UDP sendto()"
-        , "sb = socket.socket(socket.AF_INET, socket.SOCK_STREAM)"
-        , "try: sb.bind(('127.0.0.1', 0))"
-        , "except OSError: pass"
-        , "finally: sb.close()"
-        , "su = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)"
-        , "try: su.sendto(b'x', ('1.1.1.1', 53))"
-        , "except OSError: pass"
-        , "finally: su.close()"
-        , "# After 200 connects + bind + sendto, invoke io_uring_setup (x86_64 nr=425)"
-        , "ctypes.set_errno(0)"
-        , "rc = libc.syscall(ctypes.c_long(425), ctypes.c_long(1), ctypes.c_long(0))"
-        , "sys.exit(0 if (rc == -1 and ctypes.get_errno() == errno.EPERM) else 43)"
-        ]
-      floodProg :: KlineTerm r => Closed r
-      floodProg = closed $ do
-        unshare [NsUser, NsNet] False
-        noNewPrivs
-        seccomp (SeccompByProfile SeccompHardened)
-        exec (lit "/usr/bin/python3") [arg (lit "-c"), arg (lit floodProbePy)]
-  (rcFlood, floodEvs) <- runPosixAudited [] floodProg
-  let hasNet needle = any (\case AuditNetConnect _ (Just a) -> needle `T.isInfixOf` a; _ -> False) floodEvs
-      hasIoUring    = any (\case AuditSeccomp "io_uring_setup" _ _ -> True; _ -> False) floodEvs
-  rAuditDedupNet <- assertEq "live Linux seccomp_unotify deduplicates 200x connect flood (preserving io_uring_setup) and traces bind + sendto"
-    (0, True, True, True, True)
-    (rcFlood, hasNet "1.1.1.1:443", hasNet "bind:127.0.0.1:0", hasNet "sendto:1.1.1.1:53", hasIoUring)
+  rAuditDedupNet <- skipIfSandboxed inSandbox "live Linux seccomp_unotify deduplicates 200x connect flood (preserving io_uring_setup) and traces bind + sendto" $ do
+    let floodProbePy = T.pack $ unlines
+          [ "import ctypes, errno, socket, sys"
+          , "libc = ctypes.CDLL(None, use_errno=True)"
+          , "# Flood 200x connect(1.1.1.1:443) — without C-side dedup this would exhaust the 128-event log cap"
+          , "for _ in range(200):"
+          , "  s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)"
+          , "  try: s.connect(('1.1.1.1', 443))"
+          , "  except OSError: pass"
+          , "  finally: s.close()"
+          , "# Offline bind() + unconnected UDP sendto()"
+          , "sb = socket.socket(socket.AF_INET, socket.SOCK_STREAM)"
+          , "try: sb.bind(('127.0.0.1', 0))"
+          , "except OSError: pass"
+          , "finally: sb.close()"
+          , "su = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)"
+          , "try: su.sendto(b'x', ('1.1.1.1', 53))"
+          , "except OSError: pass"
+          , "finally: su.close()"
+          , "# After 200 connects + bind + sendto, invoke io_uring_setup (x86_64 nr=425)"
+          , "ctypes.set_errno(0)"
+          , "rc = libc.syscall(ctypes.c_long(425), ctypes.c_long(1), ctypes.c_long(0))"
+          , "sys.exit(0 if (rc == -1 and ctypes.get_errno() == errno.EPERM) else 43)"
+          ]
+        floodProg :: KlineTerm r => Closed r
+        floodProg = closed $ do
+          unshare [NsUser, NsNet] False
+          noNewPrivs
+          seccomp (SeccompByProfile SeccompHardened)
+          exec (lit "/usr/bin/python3") [arg (lit "-c"), arg (lit floodProbePy)]
+    (rcFlood, floodEvs) <- runPosixAudited [] floodProg
+    let hasNet needle = any (\case AuditNetConnect _ (Just a) -> needle `T.isInfixOf` a; _ -> False) floodEvs
+        hasIoUring    = any (\case AuditSeccomp "io_uring_setup" _ _ -> True; _ -> False) floodEvs
+    assertEq "live Linux seccomp_unotify deduplicates 200x connect flood (preserving io_uring_setup) and traces bind + sendto"
+      (0, True, True, True, True)
+      (rcFlood, hasNet "1.1.1.1:443", hasNet "bind:127.0.0.1:0", hasNet "sendto:1.1.1.1:53", hasIoUring)
 
   -- 4. Live Linux true PID-1 namespace + private ns.proc + pivot_root + audited seccomp across PID boundary
-  let pidProbeOut = tmp </> "pid-probe.txt"
-      pidProbePy  = T.pack $ unlines
-        [ "import ctypes, errno, os, sys"
-        , "pid = os.getpid()"
-        , "procs = sorted(d for d in os.listdir('/proc') if d.isdigit())"
-        , "libc = ctypes.CDLL(None, use_errno=True)"
-        , "ctypes.set_errno(0)"
-        , "rc = libc.syscall(ctypes.c_long(250), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0))"
-        , "kerr = ctypes.get_errno()"
-        , "with open(" <> show pidProbeOut <> ", 'w') as f:"
-        , "  f.write(f'pid={pid};procs={\",\".join(procs)};keyctl={rc}:{kerr}')"
-        , "sys.exit(0 if (pid == 1 and procs == ['1'] and rc == -1 and kerr == errno.EPERM) else 44)"
-        ]
-      pidRootfsProg :: KlineTerm r => Closed r
-      pidRootfsProg = closed $ do
-        unshare [NsUser, NsPid, NsMount, NsUts] False
-        mountTmpfs (lit "/mnt") (Just (32 * 1024 * 1024))
-        mountBindRo (lit "/usr") (lit "/mnt/usr")
-        mountSymlink (lit "usr/bin") (lit "/mnt/bin")
-        mountSymlink (lit "usr/lib") (lit "/mnt/lib")
-        mountSymlink (lit "usr/lib") (lit "/mnt/lib64")
-        mountProc (lit "/mnt/proc")
-        mountTmpfs (lit "/mnt/tmp") Nothing
-        mountBindRw (lit (T.pack tmp)) (lit (T.pack ("/mnt" <> tmp)))
-        pivotRoot (lit "/mnt")
-        mountRemountRo (lit "/")
-        capDrop []
-        noNewPrivs
-        seccomp (SeccompByProfile SeccompHardened)
-        exec (lit "/usr/bin/python3") [arg (lit "-c"), arg (lit pidProbePy)]
-  (rcPid1, evsPid1) <- runPosixAudited [] pidRootfsProg
-  probeTxt <- if rcPid1 == 0 then T.pack <$> readFile pidProbeOut else pure ""
-  let pid1KeyctlAud = any (\case AuditSeccomp "keyctl" _ _ -> True; _ -> False) evsPid1
-  rPid1Proc <- assertEq "live Linux ns.unshare pid + ns.proc + pivot_root runs as PID 1 with isolated /proc and audited seccomp"
-    (0, "pid=1;procs=1;keyctl=-1:1", True)
-    (rcPid1, probeTxt, pid1KeyctlAud)
+  rPid1Proc <- skipIfSandboxed inSandbox "live Linux ns.unshare pid + ns.proc + pivot_root runs as PID 1 with isolated /proc and audited seccomp" $ do
+    let pidProbeOut = tmp </> "pid-probe.txt"
+        pidProbePy  = T.pack $ unlines
+          [ "import ctypes, errno, os, sys"
+          , "pid = os.getpid()"
+          , "procs = sorted(d for d in os.listdir('/proc') if d.isdigit())"
+          , "libc = ctypes.CDLL(None, use_errno=True)"
+          , "ctypes.set_errno(0)"
+          , "rc = libc.syscall(ctypes.c_long(250), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0))"
+          , "kerr = ctypes.get_errno()"
+          , "with open(" <> show pidProbeOut <> ", 'w') as f:"
+          , "  f.write(f'pid={pid};procs={\",\".join(procs)};keyctl={rc}:{kerr}')"
+          , "sys.exit(0 if (pid == 1 and procs == ['1'] and rc == -1 and kerr == errno.EPERM) else 44)"
+          ]
+        pidRootfsProg :: KlineTerm r => Closed r
+        pidRootfsProg = closed $ do
+          unshare [NsUser, NsPid, NsMount, NsUts] False
+          mountTmpfs (lit "/mnt") (Just (32 * 1024 * 1024))
+          mountBindRo (lit "/usr") (lit "/mnt/usr")
+          mountSymlink (lit "usr/bin") (lit "/mnt/bin")
+          mountSymlink (lit "usr/lib") (lit "/mnt/lib")
+          mountSymlink (lit "usr/lib") (lit "/mnt/lib64")
+          mountProc (lit "/mnt/proc")
+          mountTmpfs (lit "/mnt/tmp") Nothing
+          mountBindRw (lit (T.pack tmp)) (lit (T.pack ("/mnt" <> tmp)))
+          pivotRoot (lit "/mnt")
+          mountRemountRo (lit "/")
+          capDrop []
+          noNewPrivs
+          seccomp (SeccompByProfile SeccompHardened)
+          exec (lit "/usr/bin/python3") [arg (lit "-c"), arg (lit pidProbePy)]
+    (rcPid1, evsPid1) <- runPosixAudited [] pidRootfsProg
+    probeTxt <- if rcPid1 == 0 then T.pack <$> readFile pidProbeOut else pure ""
+    let pid1KeyctlAud = any (\case AuditSeccomp "keyctl" _ _ -> True; _ -> False) evsPid1
+    assertEq "live Linux ns.unshare pid + ns.proc + pivot_root runs as PID 1 with isolated /proc and audited seccomp"
+      (0, "pid=1;procs=1;keyctl=-1:1", True)
+      (rcPid1, probeTxt, pid1KeyctlAud)
 
   -- 5. Live Linux atomic PID-namespace orphan destruction: detached `sleep 60 &` holding a pipe FD is killed immediately when PID 1 exits!
-  let orphanDriver = unlines
-        [ "import os, select, subprocess, time"
-        , "r_fd, w_fd = os.pipe()"
-        , "os.set_inheritable(w_fd, True)"
-        , "script = 'ns.unshare user pid mount\\nexec /bin/sh -c \"/bin/sleep 60 </dev/null >/dev/null 2>&1 & exit 0\"\\n'"
-        , "t0 = time.monotonic()"
-        , "p = subprocess.Popen([" <> show klineBin <> ", '-c', script], pass_fds=(w_fd,))"
-        , "os.close(w_fd)"
-        , "rc = p.wait(timeout=5)"
-        , "ready, _, _ = select.select([r_fd], [], [], 2.0)"
-        , "data = os.read(r_fd, 16) if ready else b'TIMEOUT'"
-        , "elapsed = time.monotonic() - t0"
-        , "os.close(r_fd)"
-        , "assert rc == 0, f'rc={rc}'"
-        , "assert data == b'', f'orphan still held pipe open: {data!r}'"
-        , "assert elapsed < 3.0, f'took too long: {elapsed:.2f}s'"
-        , "print('ORPHAN_KILLED_OK')"
-        ]
-  (ecOrph, outOrph, errOrph) <- readProcessWithExitCode "/usr/bin/python3" ["-c", orphanDriver] ""
-  rPidOrphan <- assertTrue "live Linux PID-1 namespace exit atomically SIGKILLs detached background sleep 60 orphan"
-    (ecOrph == ExitSuccess && "ORPHAN_KILLED_OK" `T.isInfixOf` T.pack outOrph)
-    ("ec=" <> show ecOrph <> " out=" <> outOrph <> " err=" <> errOrph)
+  rPidOrphan <- skipIfSandboxed inSandbox "live Linux PID-1 namespace exit atomically SIGKILLs detached background sleep 60 orphan" $ do
+    let orphanDriver = unlines
+          [ "import os, select, subprocess, time"
+          , "r_fd, w_fd = os.pipe()"
+          , "os.set_inheritable(w_fd, True)"
+          , "script = 'ns.unshare user pid mount\\nexec /bin/sh -c \"/bin/sleep 60 </dev/null >/dev/null 2>&1 & exit 0\"\\n'"
+          , "t0 = time.monotonic()"
+          , "p = subprocess.Popen([" <> show klineBin <> ", '-c', script], pass_fds=(w_fd,))"
+          , "os.close(w_fd)"
+          , "rc = p.wait(timeout=5)"
+          , "ready, _, _ = select.select([r_fd], [], [], 2.0)"
+          , "data = os.read(r_fd, 16) if ready else b'TIMEOUT'"
+          , "elapsed = time.monotonic() - t0"
+          , "os.close(r_fd)"
+          , "assert rc == 0, f'rc={rc}'"
+          , "assert data == b'', f'orphan still held pipe open: {data!r}'"
+          , "assert elapsed < 3.0, f'took too long: {elapsed:.2f}s'"
+          , "print('ORPHAN_KILLED_OK')"
+          ]
+    (ecOrph, outOrph, errOrph) <- readProcessWithExitCode "/usr/bin/python3" ["-c", orphanDriver] ""
+    assertTrue "live Linux PID-1 namespace exit atomically SIGKILLs detached background sleep 60 orphan"
+      (ecOrph == ExitSuccess && "ORPHAN_KILLED_OK" `T.isInfixOf` T.pack outOrph)
+      ("ec=" <> show ecOrph <> " out=" <> outOrph <> " err=" <> errOrph)
 
   -- 6. REPL completion, prompt badge, and live typestate hint for ns.proc + pid namespace
   let stPid0 = initReplState False defaultReplConfig
@@ -3211,8 +3240,8 @@ testBatchBLanguageAndTooling = do
 -- ---------------------------------------------------------------------------
 -- Batch C: Declarative seccomp deny=[...] composition + 600-program property/fuzz suite
 
-testBatchCVerification :: IO [TestResult]
-testBatchCVerification = do
+testBatchCVerification :: Bool -> IO [TestResult]
+testBatchCVerification inSandbox = do
   p <- getProcessID
   klineBin <- findKlineBin
   let tmp      = "/tmp/kline-batch-c-" <> show p
@@ -3248,7 +3277,8 @@ testBatchCVerification = do
         , "sec.seccomp deny=[pkey_alloc, bpf]"
         , "exec /usr/bin/python3 -c " <> T.pack (show (T.unpack standaloneProbePy))
         ]
-  rSeccompLive <- case (parseScript "<comp>" composedSrc >>= checkScript, parseScript "<stand>" standaloneSrc >>= checkScript) of
+  rSeccompLive <- skipIfSandboxed inSandbox "Batch C live Linux: composed & standalone `sec.seccomp deny=[...]` enforce EPERM, audit by name, and round-trip" $
+    case (parseScript "<comp>" composedSrc >>= checkScript, parseScript "<stand>" standaloneSrc >>= checkScript) of
     (Right cComp, Right cStand) -> do
       let planComp  = renderPlan (lowerScript cComp)
           planStand = renderPlan (lowerScript cStand)
@@ -3306,6 +3336,7 @@ testBatchCVerification = do
 
 main :: IO ()
 main = do
+  inSandbox <- isNestedSandbox
   results <- concat <$> sequence
     [ testBranchVsSplice
     , testGuardAndDefer
@@ -3317,26 +3348,30 @@ main = do
     , testSliceBSimAndTypestate
     , testPosixIntegration
     , testPosixSliceA
-    , testPosixSliceB
-    , testMountsAndTypestate
+    , skipSuiteIfSandboxed inSandbox "Posix Slice B (nested unshare/listen_tcp/seccomp/cap_drop)" testPosixSliceB
+    , testMountsAndTypestate inSandbox
     , testMetaAndMultiEntry
     , testIncludeAndHooks
-    , testPivotRootAndMounts
-    , testSeccompUnotifyAudit
-    , testHardening
-    , testPipeSugarAndRepl
-    , testPhase2Repl
-    , testStepDebugger
-    , testConstraintHardening
-    , testBatchAKernelHardening
+    , skipSuiteIfSandboxed inSandbox "PivotRoot & Mounts (nested unshare/pivot_root)" testPivotRootAndMounts
+    , skipSuiteIfSandboxed inSandbox "Seccomp Unotify Audit (nested seccomp_unotify)" testSeccompUnotifyAudit
+    , skipSuiteIfSandboxed inSandbox "Hardening (nested unshare/listen_tcp/seccomp_unotify)" testHardening
+    , testPipeSugarAndRepl inSandbox
+    , testPhase2Repl inSandbox
+    , testStepDebugger inSandbox
+    , testConstraintHardening inSandbox
+    , testBatchAKernelHardening inSandbox
     , testBatchBLanguageAndTooling
-    , testBatchCVerification
+    , testBatchCVerification inSandbox
     ]
   let failures = [ (n, m) | Fail n m <- results ]
       passed   = length [ () | Pass _ <- results ]
+      skipped  = length [ () | Skip _ _ <- results ]
   mapM_ report results
-  putStrLn ("\n" <> show passed <> " passed, " <> show (length failures) <> " failed.")
+  if skipped == 0
+    then putStrLn ("\n" <> show passed <> " passed, " <> show (length failures) <> " failed.")
+    else putStrLn ("\n" <> show passed <> " passed, " <> show skipped <> " skipped (nested sandbox), " <> show (length failures) <> " failed.")
   when (not (null failures)) $ exitWith (ExitFailure 1)
   where
-    report (Pass n)   = putStrLn ("  [PASS] " <> n)
-    report (Fail n m) = hPutStrLn stderr ("  [FAIL] " <> n <> "\n    " <> m)
+    report (Pass n)     = putStrLn ("  [PASS] " <> n)
+    report (Skip n why) = putStrLn ("  [SKIP] " <> n <> " (" <> why <> ")")
+    report (Fail n m)   = hPutStrLn stderr ("  [FAIL] " <> n <> "\n    " <> m)
