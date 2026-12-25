@@ -1,0 +1,540 @@
+.TH KLINE 1 "2026-12-25" "kline 0.2.0.0" "User Commands"
+.SH NAME
+kline \- continuation-passing process orchestration shell and Linux isolation substrate
+.SH SYNOPSIS
+.B kline
+.br
+.B kline repl
+.RI [ \-\-load= file ]
+.RI [ \-\-scope-entry= file : entry ]
+.br
+.B kline step
+.RI [ \-\-ops ]
+.RI [ \-\-entry= name ]
+.I script.kl
+.RI [ entry... ]
+.br
+.B kline
+.I script.kl
+.RI [ args... ]
+.br
+.B kline run
+.RI [ \-\-entry= name ]
+.RI [ "\-\-hooks-dir=" dir\  "\-\-stage=" stage\  [ "\-\-target=" target ]]
+.I script.kl
+.RI [ \-\-\ args... ]
+.br
+.B kline \-c
+.I script
+.RI [ args... ]
+.br
+.B kline check
+.RI [ \-\-prefix | \-\-bounded ]
+.IR script.kl | \-
+.br
+.B kline verify
+.RI [ \-\-json ]
+.RI [ \-\-entry= name ]
+.RI [ "\-\-hooks-dir=" dir\  "\-\-stage=" stage\  [ "\-\-target=" target ]]
+.IR script.kl | \-
+.br
+.B kline diff
+.RI [ \-\-fail-on-widening ]
+.RI [ \-\-entry= name ]
+.I old.kl new.kl
+.br
+.B kline plan
+.RI [ \-\-hash ]
+.RI [ \-\-entry= name ]
+.RI [ "\-\-hooks-dir=" dir\  "\-\-stage=" stage\  [ "\-\-target=" target ]]
+.IR script.kl | \-
+.br
+.B kline meta
+.RI [ \-\-kv ]
+.IR script.kl | \-
+.br
+.B kline entries
+.IR script.kl | \-
+.SH DESCRIPTION
+.B kline
+.RI ( continuation-line )
+is a parse-once, phase-indexed continuation-passing process orchestration shell
+and Linux isolation substrate inspired by Laurent Bercot's
+.BR execline .
+.PP
+Every
+.B .kl
+script is parsed once, statically checked for scoping,
+.BR $scalar / @list
+kinds,
+.B Open
+vs.
+.B Closed
+continuation phases, acyclic
+.B def
+macros, file-descriptor liveness/protection, and Linux security typestate before
+a single syscall executes. Consecutive
+.B K -> K
+setup combinators fuse in-process as direct Linux syscalls and vanish completely
+via
+.BR execve (2)
+on the terminal
+.B exec
+(preserving the caller's PID with zero resident interpreter).
+.SH COMMANDS
+.TP
+.B (no arguments)
+Start the interactive transactional-scope sandbox REPL when stdin is a TTY
+(otherwise print usage and exit 100).
+.TP
+.BI repl " [\-\-load=" file "] [\-\-scope-entry=" file : entry ]
+Launch the interactive sandbox and supervision REPL, optionally pre-loading a
+multi-entry
+.B .kl
+module or entering an entry's extracted setup prefix directly.
+.TP
+.BI step " [\-\-ops] [\-\-entry=" name "] " script.kl " [" entry... ]
+Run the interactive two-level audited debugger under cold-path
+.B seccomp_unotify
+supervision. Without
+.BR \-\-ops ,
+steps through recipe entries in
+.B meta.steps
+or source declaration order
+.RB ( "[R]un / [v]iew / [d]ebug / [o]ps / [s]kip / [q]uit" ).
+With
+.BR \-\-ops ,
+steps one kernel op at a time and allows dropping into a live
+.B [d]ebug
+shell between any two transitions (for example after
+.B ns.pivot_root
+and before
+.BR sec.seccomp ).
+.TP
+.BI run " [\-\-entry=" name "] [\-\-hooks-dir=" dir " \-\-stage=" stage " [\-\-target=" target "]] " script.kl " [\-\- " args... ]
+Check and execute
+.I script.kl
+(or a named
+.B entry
+block, optionally composed with phase-checked
+.I hooks.d/*.kl
+fragments) via the POSIX in-process syscall fuser.
+Passing
+.I script.kl
+directly without
+.B run
+is shebang-compatible
+.RB ( "#!/usr/bin/env kline" ).
+.TP
+.BI \-c " script " [ args... ]
+Check and execute an inline
+.B .kl
+program string.
+.TP
+.BI check " [\-\-prefix|\-\-bounded] " script.kl | \-
+Parse and statically verify a script (or stdin when
+.B \-
+is given) without executing syscalls.
+.B \-\-prefix
+verifies an open
+.B K -> K
+fragment (forbidding terminal actions such as
+.B exec
+or
+.BR exit ).
+.B \-\-bounded
+additionally rejects any unbounded
+.B repeat
+loop lacking
+.BR max=N .
+.TP
+.BI verify " [\-\-json] [\-\-entry=" name "] [\-\-hooks-dir=" dir " \-\-stage=" stage " [\-\-target=" target "]] " script.kl | \-
+Run the static
+.B Verify
+backend to validate
+.B SecState
+and
+.B FdState
+invariants and print the extracted capability manifest (namespaces,
+.BR map_root ,
+.BR pivot_root ,
+mounts, Landlock rules, seccomp specs, kept capabilities, protected FDs,
+rlimits, invoked programs, and boundedness) as human-readable text or JSON
+.RB ( \-\-json ).
+.TP
+.BI diff " [\-\-fail-on-widening] [\-\-entry=" name "] " old.kl " " new.kl
+Compare two scripts semantically via
+.B Verify
+and report capability narrowings, widenings, and changes (namespace or
+.B pivot_root
+removal,
+.B net:none
+removal, Landlock or kept-capability widening, per-syscall seccomp removals,
+new host mounts, or newly unbounded
+.B repeat
+loops). With
+.BR \-\-fail-on-widening ,
+exits
+.B 1
+if any widening is detected.
+.TP
+.BI plan " [\-\-hash] [\-\-entry=" name "] [\-\-hooks-dir=" dir " \-\-stage=" stage " [\-\-target=" target "]] " script.kl | \-
+Render the canonical, round-trippable executable
+.B .kl
+continuation plan without touching the OS, or print its FIPS 180-4 SHA-256
+digest with
+.BR \-\-hash .
+.TP
+.BI meta " [\-\-kv] " script.kl | \-
+Extract top-level static
+.B meta { ... }
+blocks without executing commands, formatted as JSON (default) or
+.BR .SRCINFO -style
+key=value lines
+.RB ( \-\-kv ).
+.TP
+.BI entries " " script.kl | \-
+List named
+.B entry
+blocks in source declaration order.
+.SH LANGUAGE OVERVIEW
+.TP
+.B Statement & exec rules
+Statements are separated by newlines or
+.BR ; .
+The final bare external command in a block is implicitly
+.B exec
+.RB ( execve (2)).
+Any non-final external command must be explicit
+.B run
+(spawn and wait, fail-fast) or
+.B chain
+(compose an external Bernstein chain-loader).
+.TP
+.B Quoting & kinds
+Bare words are never split or globbed. Single-quoted
+.RB ( '...'
+/
+.BR '''...''' )
+strings perform zero escapes and zero interpolation. Double-quoted
+.RB ( "..."
+/
+.BR """...""" )
+strings support standard escapes and lexical
+.B $VAR
+/
+.B ${VAR}
+interpolation.
+.B $scalar
+always expands to exactly one argv element;
+.B @list
+splices 0..N elements
+.RB ( @args
+holds script arguments). Mixing kinds is a compile error.
+.TP
+.B Bindings & macros
+.B let { ... }
+binds lexical scalars and lists from literals,
+.B env.get
+.RI [ default= ],
+.B env.take
+(read and unset),
+.B capture
+.RI [ max_bytes= 16MiB|N|unlimited ]
+.B { ... } ,
+.BR fs.cwd ,
+.BR fs.glob ,
+.BR proc.pid ,
+.BR str.split ,
+.BR meta.get ,
+and
+.BR meta.list .
+.B def
+.I name
+.RI [ $x\ ...\ @ys\ ... ]
+.B { ... }
+defines lexically scoped, alpha-renamed, acyclic macros inlined at check time.
+.TP
+.B Control flow & phases
+.BR guard ,
+.BR run ,
+.BR try " RC = { ... }" ,
+.BR or " { ... } { ... }" ,
+.BR try_exec ,
+.BR if / else ,
+.BR match ,
+.B splice
+/
+.B splice match
+(open
+.B K -> K
+prefixes where terminal actions are statically rejected),
+.B pipe
+(or statement-level
+.BR | ),
+.BR for " x in @L [jobs=N]" ,
+.BR each " x in @L" ,
+.BR defer " { ... }" ,
+.BR timeout " 5s { ... }" ,
+.BR repeat " [ok=[0]] [max=N] { ... }" ,
+.BR spawn ,
+.BR wait ,
+.BR exec ,
+and
+.BR exit .
+.TP
+.B Multi-entry recipes & hooks
+.B meta { ... }
+declares pure static metadata;
+.B entry
+.I name
+.B { ... }
+declares named lifecycle entry points;
+.B include
+.I "rel.kl"
+expands fragments with cycle detection. External
+.I hooks.d/*.kl
+fragments use
+.B meta { stage, priority, targets }
+where
+.B env:<stage>
+hooks are phase-checked as open prefixes and
+.BR pre: / post: / finally:
+hooks as closed blocks.
+.SH COMBINATORS
+.TP
+.B Filesystem (in-process)
+.BR fs.cd ,
+.BR fs.umask ,
+.BR fs.mkdir " <dir> [mode=0755]" ,
+.BR fs.write " <path> <text> [mode=0644] [atomic=true|false]" ,
+and predicates
+.BR fs.exists ,
+.BR fs.is_file ,
+.BR fs.is_dir .
+.TP
+.B Environment
+.BR env.set ,
+.BR env.unset ,
+.BR env.clear " [keep=[...]]" ,
+.BR env.load .
+.TP
+.B File descriptors
+.BR fd.open ,
+.BR fd.redir ,
+.BR fd.copy ,
+.BR fd.move ,
+.BR fd.swap ,
+.BR fd.close " N | N.."
+.RB ( close_range (2)),
+.BR fd.heredoc " N <text>"
+(kernel-sealed immutable
+.BR memfd_create (2)),
+.BR fd.lock " N exclusive|shared [nonblock]"
+.RB ( flock (2)),
+.BR fd.listen_tcp ,
+.BR fd.listen_unix .
+.TP
+.B Linux namespaces & rootless mounts
+.BR ns.unshare " user|net|mount|ipc|uts|pid|cgroup [map_root=true|false]" ,
+.BR ns.hostname ,
+.BR ns.tmpfs " <dir> [size=N]" ,
+.BR ns.bind_ro ,
+.BR ns.bind_rw ,
+.BR ns.symlink ,
+.BR ns.proc " <dir>"
+(private
+.I /proc
+inside a PID-1 namespace),
+.BR ns.pivot_root ,
+.BR ns.remount_ro .
+.TP
+.B Security & process supervision
+.BR sec.no_new_privs ,
+.BR sec.cap_drop " all [keep=[...]]" ,
+.BR sec.uidgid " user=U group=G" ,
+.BR sec.rlimit " nofile|as|mem|nproc|core|cpu|fsize|memlock|stack=VAL ..." ,
+.BR sec.landlock " { ro|rx|rw|rwx ...; tcp_bind|tcp_connect|udp_bind|udp_connect ...; net none; scope signals abstract_unix }" ,
+.BR sec.seccomp " [profile=hardened|no-ptrace|no-io-uring] [deny=[...]] | file=<path>"
+(62 statically validated Linux syscall names),
+.BR proc.subreaper ,
+.BR proc.pdeathsig ,
+.BR proc.cgroup ,
+.BR proc.cgroup_kill .
+.SH STATIC TYPESTATE
+Before execution,
+.B kline
+threads both
+.B SecState
+and
+.B FdState
+along every continuation path (computing a conservative meet across
+.B splice
+/
+.B splice match
+arms) and rejects invalid kernel transition orders at check time:
+.IP \(bu 2
+.B sec.landlock
+or
+.B sec.seccomp
+before
+.B sec.no_new_privs
+.IP \(bu 2
+.B sec.cap_drop
+or privileged TCP port (<1024) binds after
+.B sec.uidgid
+(unless
+.B NET_BIND_SERVICE
+was retained or a fresh user namespace was entered)
+.IP \(bu 2
+.B ns.tmpfs / ns.bind_ro / ns.bind_rw / ns.pivot_root / ns.remount_ro
+without
+.B ns.unshare ... mount
+(or after
+.B sec.cap_drop all
+/
+.B sec.seccomp
+blocking
+.BR mount )
+.IP \(bu 2
+.B ns.proc
+without both
+.B pid
+and
+.B mount
+namespaces
+.IP \(bu 2
+.B ns.unshare
+after
+.B sec.seccomp
+blocking
+.BR unshare (2)
+.IP \(bu 2
+.B fd.close N..
+or
+.B fd.open
+clobbering an active
+.BR fd.lock ,
+.B fd.heredoc
+(FD >= 3), or
+.B fd.listen_*
+descriptor, or referencing an already-closed FD
+.SH INTERACTIVE REPL
+In
+.B kline repl ,
+the shell never irreversibly sandboxes itself. Instead, irreversible transitions
+are pushed onto a transactional stack of checked
+.B Prefix
+frames while commands run in forked children with full setup fusion and
+.BR execve (2).
+.TP
+.B Scope & job commands
+.BR "scope push" " [name] { ... }" ,
+.BR "scope pop" ,
+.BR "scope show" ,
+.BR "scope scratch" " <mount> [name]" ,
+.BR "scope load" " <prefix.kl>" ,
+.BR "scope from-entry" " [--full] <file.kl> [entry]" ,
+.BR jobs ,
+.BR fg " [%id]" ,
+.BR bg " [%id]" ,
+trailing
+.B &
+and
+.BR Ctrl-Z .
+.TP
+.B Inspection, auditing & export directives
+.BR :load " <file.kl>" ,
+.BR :entries ,
+.BR :run " [entry] [&]" ,
+.BR :verify " [cmd]" ,
+.BR :plan " [--hash] [cmd]" ,
+.BR :plan " --diff <entry1> <entry2>" ,
+.BR :audit " <cmd> [&]"
+(cold-path
+.B seccomp_unotify
+denial capture for seccomp syscalls and offline
+.BR connect / bind / sendto ),
+.BR :step " [--ops] [entries...]" ,
+.BR :export " [--snapshot|--replay] <out.kl>" ,
+.BR :quit .
+.PP
+The prompt displays live active typestate badges
+.RB ( nnp ,
+.BR ll ,
+.BR net:none ,
+.BR sc ,
+.BR pivot ,
+.BR ns:mnt,pid,net,uts ,
+.BR map_root ,
+.BR lock:fdN ,
+.BR sealed:fdN ,
+.BR scratch ),
+with built-in raw-termios editing, kind-aware Tab completion, live typestate
+hints, bracketed paste, and persistent history at
+.IR $XDG_STATE_HOME/kline/history .
+.SH EXIT STATUS
+.TP
+.B 0
+Command, script, check, verification, or diff succeeded (with no widening).
+.TP
+.B 1
+.B kline diff \-\-fail-on-widening
+detected at least one capability widening (or command returned exit 1).
+.TP
+.B 100
+CLI usage error, parse/scoping/kind/phase/typestate error, boundedness failure,
+or
+.B capture max_bytes
+overflow.
+.TP
+.B 124
+A
+.B timeout
+block expired.
+.TP
+.B 128 + sig
+Child process terminated by signal
+.IR sig .
+.SH FILES
+.TP
+.I $XDG_STATE_HOME/kline/history
+Persistent REPL command history (defaults to
+.IR ~/.local/state/kline/history ).
+.TP
+.I /usr/share/doc/kline/PRIMER.md
+Progressive tutorial and Haskell continuation/typestate design rationale (or
+.I ~/.local/share/doc/kline/PRIMER.md
+for local installs).
+.SH EXAMPLES
+.nf
+# Statically verify a script (rejecting unbounded repeat loops)
+kline check --bounded examples/sandbox.kl
+
+# Inspect capability manifest as JSON and diff against a modified policy
+kline verify --json examples/sandbox.kl
+kline diff --fail-on-widening old.kl new.kl
+
+# Emit canonical executable plan, hash it, and verify round-tripping
+kline plan --hash examples/sandbox.kl
+kline plan examples/sandbox.kl | kline check -
+
+# Extract static metadata without executing untrusted commands
+kline meta examples/recipe.kl
+kline meta --kv examples/recipe.kl
+
+# Step through a recipe op-by-op with audited seccomp_unotify supervision
+kline step --ops examples/sandbox.kl
+
+# Launch REPL pre-loaded with an entry's exact sandbox prefix
+kline repl --scope-entry=examples/recipe.kl:build
+.fi
+.SH LICENSE
+Copyright 2026 Svilen Kozhuharov. Licensed under the Apache License, Version 2.0.
+.SH SEE ALSO
+.BR maur (1),
+.BR landlock (7),
+.BR seccomp (2),
+.BR user_namespaces (7),
+.BR pivot_root (2),
+.BR close_range (2)

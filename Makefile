@@ -7,6 +7,7 @@ DESTDIR     ?=
 BINDIR      ?= $(PREFIX)/bin
 DATADIR     ?= $(PREFIX)/share
 DOCDIR      ?= $(DATADIR)/doc/kline
+MANDIR      ?= $(DATADIR)/man/man1
 LICENSEDIR  ?= $(DATADIR)/licenses/kline
 
 EXAMPLES    := $(wildcard examples/*.kl)
@@ -31,9 +32,10 @@ install: $(INSTALL_DEPS)
 	@bin="$$($(CABAL) list-bin $(CABAL_FLAGS) exe:kline 2>/dev/null || find dist-newstyle -type f -perm -111 -path '*/build/kline/kline' | head -n 1)"; \
 	test -n "$$bin" -a -x "$$bin" || { echo "error: kline binary not found; run 'make build' first" >&2; exit 1; }; \
 	$(INSTALL) -Dm755 "$$bin" "$(DESTDIR)$(BINDIR)/kline"
-	$(INSTALL) -Dm644 LICENSE   "$(DESTDIR)$(LICENSEDIR)/LICENSE"
-	$(INSTALL) -Dm644 README.md "$(DESTDIR)$(DOCDIR)/README.md"
-	$(INSTALL) -Dm644 PRIMER.md "$(DESTDIR)$(DOCDIR)/PRIMER.md"
+	$(INSTALL) -Dm644 LICENSE     "$(DESTDIR)$(LICENSEDIR)/LICENSE"
+	$(INSTALL) -Dm644 README.md   "$(DESTDIR)$(DOCDIR)/README.md"
+	$(INSTALL) -Dm644 PRIMER.md   "$(DESTDIR)$(DOCDIR)/PRIMER.md"
+	$(INSTALL) -Dm644 doc/kline.1 "$(DESTDIR)$(MANDIR)/kline.1"
 	@for f in $(EXAMPLES); do \
 		$(INSTALL) -Dm644 "$$f" "$(DESTDIR)$(DOCDIR)/$$f"; \
 	done
@@ -43,6 +45,7 @@ install-local:
 
 uninstall:
 	rm -f "$(DESTDIR)$(BINDIR)/kline"
+	rm -f "$(DESTDIR)$(MANDIR)/kline.1"
 	rm -f "$(DESTDIR)$(LICENSEDIR)/LICENSE"
 	rm -f "$(DESTDIR)$(DOCDIR)/README.md" "$(DESTDIR)$(DOCDIR)/PRIMER.md"
 	@for f in $(EXAMPLES); do \

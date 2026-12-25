@@ -54,6 +54,7 @@ entry build {
   run install -Dm644 LICENSE "$PKGDIR/usr/share/licenses/$NAME/LICENSE"
   run install -Dm644 README.md "$PKGDIR/usr/share/doc/$NAME/README.md"
   run install -Dm644 PRIMER.md "$PKGDIR/usr/share/doc/$NAME/PRIMER.md"
+  run install -Dm644 doc/kline.1 "$PKGDIR/usr/share/man/man1/kline.1"
   run install -Dm644 examples/sandbox.kl "$PKGDIR/usr/share/doc/$NAME/examples/sandbox.kl"
   run install -Dm644 examples/recipe.kl "$PKGDIR/usr/share/doc/$NAME/examples/recipe.kl"
 

@@ -27,7 +27,7 @@ fd.close 5..
 /usr/bin/myapp --listen-fd 3 --secret-fd 4 @args   # final command => execve; kline vanishes
 ```
 
-> New to `kline`? Read the **[Primer](PRIMER.md)** for the full rationale, progressive examples (from 4-line launchers to rootless Landlock + seccomp sandboxes), and the Haskell `Cont` / typestate explanation behind every feature.
+> New to `kline`? Read the **[Primer](PRIMER.md)** for the full rationale, progressive examples (from 4-line launchers to rootless Landlock + seccomp sandboxes), and the Haskell `Cont` / typestate explanation behind every feature, or consult the manual page **`man kline`** ([`doc/kline.1`](doc/kline.1)).
 
 ## Core Ideas
 
