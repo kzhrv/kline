@@ -17,6 +17,8 @@ meta {
   depends     = ["glibc", "gmp", "libffi"]
   makedepends = ["ghc", "cabal-install", "gcc", "libarchive", "zstd"]
   sources     = []
+  feedback_title = "package-feedback"
+  feedback_uri = "at://did:plc:sepgjbygq7em6jsmg24zat3a/org.tangled.track.ticket/1"
 }
 
 entry build {
