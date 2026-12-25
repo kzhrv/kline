@@ -14,8 +14,8 @@ copyright:          Copyright (c) 2026 Svilen Kozhuharov
 author:             Svilen Kozhuharov
 maintainer:         s@kzhrv.com
 category:           System, Shell
-homepage:           https://github.com/kzhrv/kline
-bug-reports:        https://github.com/kzhrv/kline/issues
+homepage:           https://tangled.org/kzhrv.tngl.sh/kline
+bug-reports:        https://tangled.org/kzhrv.tngl.sh/kline/issues
 build-type:         Simple
 extra-doc-files:
   README.md
@@ -26,7 +26,7 @@ extra-source-files:
 
 source-repository head
   type:     git
-  location: https://github.com/kzhrv/kline.git
+  location: https://tangled.org/kzhrv.tngl.sh/kline
 
 common warnings
   ghc-options:        -Wall -Wcompat -Widentities -Wincomplete-record-updates -Wincomplete-uni-patterns -Wpartial-fields -Wredundant-constraints
