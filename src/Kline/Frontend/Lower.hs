@@ -199,8 +199,10 @@ lowerTerm env = \case
     branchTail (lowerCond env cond) (lowerClosed env thn) (lowerClosed env els)
   TMatchTail scrut arms def ->
     matchTail (lowerVal env scrut) [(map (lowerVal env) ps, lowerClosed env b) | (ps, b) <- arms] (lowerClosed env def)
-  TRepeatWhile okCodes sub ->
-    repeatWhile okCodes (lowerClosed env sub)
+  TRepeatWhile mMax okCodes sub ->
+    case mMax of
+      Nothing -> repeatWhile okCodes (lowerClosed env sub)
+      Just n  -> repeatWhileMax n okCodes (lowerClosed env sub)
   TPipeAll stages ->
     pipeAll (map (lowerClosed env) stages)
   TForList mJobs var lst body -> do

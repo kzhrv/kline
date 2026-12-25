@@ -93,6 +93,7 @@ import System.Posix.Process
   , getProcessID
   , getProcessStatus
   )
+import System.Posix.Signals (sigTERM, signalProcess)
 import System.Posix.Types (CPid (..), Fd (..), ProcessID)
 import System.Posix.User (getGroupEntryForName, getUserEntryForName, groupID, userID)
 
@@ -135,6 +136,9 @@ foreign import ccall unsafe "kline_landlock_apply"
 
 foreign import ccall safe "kline_wait_pid_timeout"
   c_wait_pid_timeout :: CPid -> CInt -> CInt -> Ptr CInt -> IO CInt
+
+foreign import ccall safe "kline_wait_pid_defer"
+  c_wait_pid_defer :: CPid -> Ptr CInt -> Ptr CInt -> IO CInt
 
 foreign import ccall safe "kline_wait_any_of"
   c_wait_any_of :: Ptr CPid -> CInt -> Ptr CPid -> Ptr CInt -> IO CInt
@@ -711,6 +715,31 @@ readAllFd fd = do
   hClose h
   pure bs
 
+-- | Read all bytes from @fd@ up to an optional maximum byte cap.
+-- Closes @fd@ immediately on overflow without buffering unbounded memory.
+readFdBounded :: Maybe Word64 -> Fd -> IO (Either Word64 BS.ByteString)
+readFdBounded Nothing fd = Right <$> readAllFd fd
+readFdBounded (Just limit) fd
+  | limit == maxBound = Right <$> readAllFd fd
+  | otherwise = do
+      h <- fdToHandle fd
+      go h 0 [] `finally` ignoreIO (hClose h)
+  where
+    chunkSize :: Int
+    chunkSize = 65536
+
+    go h acc chunks = do
+      let remaining = limit - acc
+          toRead    = fromIntegral (min (fromIntegral chunkSize :: Word64) (remaining + 1))
+      bs <- BS.hGet h toRead
+      if BS.null bs
+        then pure (Right (BS.concat (reverse chunks)))
+        else
+          let nextAcc = acc + fromIntegral (BS.length bs)
+          in if nextAcc > limit
+               then pure (Left limit)
+               else go h nextAcc (bs : chunks)
+
 openFdWith :: KT.OpenMode -> KT.OpenOpts -> FilePath -> IO Fd
 openFdWith mode opts path = do
   let (unixMode, flags) = case mode of
@@ -1103,13 +1132,13 @@ instance KlineOpen Posix where
     k ctx'
 
   kUnshare nss mapRoot (Posix k) = Posix $ \ctx -> do
-    let mask = foldl (.|.) 0 (map KT.nsBit nss)
-        mr   = if mapRoot then 1 else 0
+    let nsMask = foldl (.|.) 0 (map KT.nsBit nss)
+        mr     = if mapRoot then 1 else 0
         ctx' = ctx
           { posixOfflineNet = posixOfflineNet ctx || KT.NsNet `elem` nss
           , posixKeptCaps   = if KT.NsUser `elem` nss then [] else posixKeptCaps ctx
           }
-    rc <- c_unshare mask mr
+    rc <- c_unshare nsMask mr
     if rc == 0
       then k ctx'
       else do
@@ -1121,7 +1150,7 @@ instance KlineOpen Posix where
         if e == eINVAL && KT.NsUser `elem` nss
           then do
             let child = Posix $ \cctx -> do
-                  checkC "ns.unshare" (c_unshare mask mr)
+                  checkC "ns.unshare" (c_unshare nsMask mr)
                   k cctx
             p <- spawnChild child ctx'
             waitForPid p
@@ -1202,21 +1231,37 @@ instance KlineOpen Posix where
       flushStd
       exitIntImmediately code
     closeFd w
-    bs <- readAllFd r
-    code <- waitForPid p
-    if code /= 0 && not (KT.capAllowFail opts)
-      then pure code
-      else do
-        let raw = TE.decodeUtf8Lenient bs
-            val = if KT.capChomp opts then chompOne raw else raw
-        unPosix (k (PosixVal val)) ctx
+    let effCap = case KT.capMaxBytes opts of
+          Nothing              -> Just KT.defaultCaptureMaxBytes
+          Just n | n == maxBound -> Nothing
+                 | otherwise     -> Just n
+    eBs <- readFdBounded effCap r
+    case eBs of
+      Left limit -> do
+        ignoreIO (signalProcess sigTERM p)
+        _ <- waitForPid p
+        hPutStrLn stderr ("kline: capture exceeded max_bytes limit (" <> show limit <> " bytes)")
+        pure 100
+      Right bs -> do
+        code <- waitForPid p
+        if code /= 0 && not (KT.capAllowFail opts)
+          then pure code
+          else do
+            let raw = TE.decodeUtf8Lenient bs
+                val = if KT.capChomp opts then chompOne raw else raw
+            unPosix (k (PosixVal val)) ctx
 
   kReadStdin chomp k = Posix $ \ctx -> do
     dupIn <- dup stdInput
-    bs <- readAllFd dupIn
-    let raw = TE.decodeUtf8Lenient bs
-        val = if chomp then chompOne raw else raw
-    unPosix (k (PosixVal val)) ctx
+    eBs <- readFdBounded (Just KT.defaultStreamMaxBytes) dupIn
+    case eBs of
+      Left limit -> do
+        hPutStrLn stderr ("kline: stdin.read exceeded max_bytes limit (" <> show limit <> " bytes)")
+        pure 100
+      Right bs -> do
+        let raw = TE.decodeUtf8Lenient bs
+            val = if chomp then chompOne raw else raw
+        unPosix (k (PosixVal val)) ctx
 
   kGlob (PosixVal pat) allowEmpty k = Posix $ \ctx -> do
     matches <- map T.pack <$> expandGlob (T.unpack pat)
@@ -1338,14 +1383,19 @@ instance KlineOpen Posix where
 
   kEachLine (PosixVal delim) k = Posix $ \ctx -> do
     dupIn <- dup stdInput
-    bs <- readAllFd dupIn
-    let raw = TE.decodeUtf8Lenient bs
-        trimmed = maybe raw id (T.stripSuffix delim raw)
-        items
-          | T.null raw   = []
-          | T.null delim = [raw]
-          | otherwise    = T.splitOn delim trimmed
-    go items ctx
+    eBs <- readFdBounded (Just KT.defaultStreamMaxBytes) dupIn
+    case eBs of
+      Left limit -> do
+        hPutStrLn stderr ("kline: each_line exceeded max_bytes limit (" <> show limit <> " bytes)")
+        pure 100
+      Right bs -> do
+        let raw = TE.decodeUtf8Lenient bs
+            trimmed = maybe raw id (T.stripSuffix delim raw)
+            items
+              | T.null raw   = []
+              | T.null delim = [raw]
+              | otherwise    = T.splitOn delim trimmed
+        go items ctx
     where
       go [] _ = pure 0
       go (v : vs) ctx = do
@@ -1355,10 +1405,21 @@ instance KlineOpen Posix where
 
   kDefer cleanup k = Posix $ \ctx -> do
     p <- spawnChild k ctx
-    code <- waitForPid p
+    (code, interruptedSig) <- alloca $ \codePtr ->
+      alloca $ \sigPtr -> do
+        rc <- c_wait_pid_defer p codePtr sigPtr
+        if rc < 0
+          then (, 0) <$> waitForPid p
+          else do
+            c <- fromIntegral <$> peek codePtr
+            s <- fromIntegral <$> peek sigPtr
+            pure (c, s)
     pc <- spawnChild cleanup ctx
     ccode <- waitForPid pc
-    pure (if code /= 0 then code else ccode)
+    pure $
+      if interruptedSig /= 0
+        then KT.exitCodeFromSignal interruptedSig
+        else if code /= 0 then code else ccode
 
   kTimeout ms sig sub (Posix k) = Posix $ \ctx -> do
     p <- spawnChild sub ctx
@@ -1397,12 +1458,14 @@ instance KlineTerm Posix where
     let chosen = pickArm scrut [(map unPosixVal ps, b) | (ps, b) <- arms] def
     in unPosix chosen ctx
 
-  kRepeatWhile okCodes sub = Posix $ \ctx -> go ctx
+  kRepeatWhile mMax okCodes sub = Posix $ \ctx -> go 1 ctx
     where
-      go ctx = do
+      go iters ctx = do
         p <- spawnChild sub ctx
         code <- waitForPid p
-        if code `elem` okCodes then go ctx else pure code
+        if code `elem` okCodes && maybe True (iters <) mMax
+          then go (iters + 1) ctx
+          else pure code
 
   kTimeoutTail ms sig sub = Posix $ \ctx -> do
     p <- spawnChild sub ctx

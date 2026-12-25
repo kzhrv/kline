@@ -46,10 +46,12 @@ library
     Kline
     Kline.Cont
     Kline.Types
+    Kline.Typestate
     Kline.Algebra
     Kline.Backend.Posix
     Kline.Backend.Sim
     Kline.Backend.Plan
+    Kline.Backend.Verify
     Kline.Frontend.Span
     Kline.Frontend.Meta
     Kline.Frontend.AST
@@ -93,6 +95,7 @@ test-suite kline-test
   ghc-options:      -rtsopts -with-rtsopts=-V0
   build-depends:
     , base
+    , bytestring
     , containers
     , directory
     , filepath

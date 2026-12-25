@@ -491,6 +491,111 @@ int kline_wait_pid_timeout(pid_t pid, int timeout_ms, int kill_sig, int *out_cod
 }
 
 /*
+ * Wait for `pid` while trapping SIGINT/SIGTERM via signalfd + pidfd_open so
+ * `defer` cleanup runs deterministically even in single-threaded (-V0) RTS.
+ *
+ * Returns:
+ *   0: child exited normally (*out_code = normalized exit code, *out_sig = 0)
+ *   1: parent received SIGINT/SIGTERM (*out_sig = signal number; child was
+ *      signaled and reaped, *out_code = 128 + *out_sig)
+ *  -1: syscall error (errno set)
+ */
+int kline_wait_pid_defer(pid_t pid, int *out_code, int *out_sig) {
+  if (!out_code || !out_sig) {
+    errno = EINVAL;
+    return -1;
+  }
+  *out_code = 111;
+  *out_sig = 0;
+
+  sigset_t smask, oldmask;
+  sigemptyset(&smask);
+  sigaddset(&smask, SIGTERM);
+  sigaddset(&smask, SIGINT);
+  if (sigprocmask(SIG_BLOCK, &smask, &oldmask) < 0) {
+    return -1;
+  }
+
+  int sfd = signalfd(-1, &smask, SFD_CLOEXEC | SFD_NONBLOCK);
+  if (sfd < 0) {
+    int saved = errno;
+    sigprocmask(SIG_SETMASK, &oldmask, NULL);
+    errno = saved;
+    return -1;
+  }
+
+  int pfd = (int)syscall(__NR_pidfd_open, pid, 0);
+  if (pfd < 0) {
+    int saved = errno;
+    close(sfd);
+    if (saved == ESRCH) {
+      int wstatus = 0;
+      while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
+      sigprocmask(SIG_SETMASK, &oldmask, NULL);
+      *out_code = normalize_wstatus(wstatus);
+      return 0;
+    }
+    sigprocmask(SIG_SETMASK, &oldmask, NULL);
+    errno = saved;
+    return -1;
+  }
+
+  struct pollfd pfds[2];
+  pfds[0].fd = pfd;
+  pfds[0].events = POLLIN;
+  pfds[1].fd = sfd;
+  pfds[1].events = POLLIN;
+
+  for (;;) {
+    pfds[0].revents = 0;
+    pfds[1].revents = 0;
+    int prc = poll(pfds, 2, -1);
+    if (prc < 0) {
+      if (errno == EINTR) continue;
+      int saved = errno;
+      close(pfd);
+      close(sfd);
+      sigprocmask(SIG_SETMASK, &oldmask, NULL);
+      errno = saved;
+      return -1;
+    }
+
+    if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+      int wstatus = 0;
+      while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
+      close(pfd);
+      close(sfd);
+      sigprocmask(SIG_SETMASK, &oldmask, NULL);
+      *out_code = normalize_wstatus(wstatus);
+      *out_sig = 0;
+      return 0;
+    }
+
+    if (pfds[1].revents & POLLIN) {
+      struct signalfd_siginfo si;
+      ssize_t n = read(sfd, &si, sizeof(si));
+      int sig = (n == (ssize_t)sizeof(si)) ? (int)si.ssi_signo : SIGTERM;
+
+      /* Forward signal to child, allow brief grace, then SIGKILL if stuck */
+      syscall(__NR_pidfd_send_signal, pfd, sig, NULL, 0);
+      pfds[0].revents = 0;
+      int grace = poll(&pfds[0], 1, 2000);
+      if (grace == 0) {
+        syscall(__NR_pidfd_send_signal, pfd, SIGKILL, NULL, 0);
+      }
+      int wstatus = 0;
+      while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
+      close(pfd);
+      close(sfd);
+      sigprocmask(SIG_SETMASK, &oldmask, NULL);
+      *out_sig = sig;
+      *out_code = 128 + sig;
+      return 1;
+    }
+  }
+}
+
+/*
  * Wait for any one child PID in `pids[0..n_pids-1]` using pidfd_open + poll(),
  * without reaping unrelated background children (e.g. from `spawn`).
  * On success, stores the reaped PID in *out_pid and normalized exit code in

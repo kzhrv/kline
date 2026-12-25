@@ -140,7 +140,7 @@ data Stmt
   | StmtForStdin !(Located Text) !(Located ValExpr) ![Located Stmt]
   | StmtEach !(Located Text) !(Located ListExpr) !(Maybe Int)
   | StmtEachLine !(Located Text) !(Located ValExpr)
-  | StmtRepeat ![Int] ![Located Stmt]
+  | StmtRepeat !(Maybe Int) ![Int] ![Located Stmt]
   | StmtDefer ![Located Stmt]
   | StmtTimeout !Int !Sig ![Located Stmt]
   | StmtTryExec ![Located Stmt]

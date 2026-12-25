@@ -149,8 +149,8 @@ expandStmt stack curFile (Located sp stmt) = case stmt of
     wrap1 (StmtForList v l mj) <$> expandStmts stack curFile body
   StmtForStdin v d body ->
     wrap1 (StmtForStdin v d) <$> expandStmts stack curFile body
-  StmtRepeat cs body ->
-    wrap1 (StmtRepeat cs) <$> expandStmts stack curFile body
+  StmtRepeat mMax cs body ->
+    wrap1 (StmtRepeat mMax cs) <$> expandStmts stack curFile body
   StmtDefer body ->
     wrap1 StmtDefer <$> expandStmts stack curFile body
   StmtTimeout ms sig body ->

@@ -5,6 +5,8 @@ module Kline.Types
   , defaultOpenOpts
   , CaptureOpts (..)
   , defaultCaptureOpts
+  , defaultCaptureMaxBytes
+  , defaultStreamMaxBytes
   , LockMode (..)
   , RlimitKind (..)
   , rlimitToCInt
@@ -35,7 +37,7 @@ module Kline.Types
   ) where
 
 import Data.Text (Text)
-import Data.Word (Word32)
+import Data.Word (Word32, Word64)
 import Foreign.C.Types (CInt)
 
 -- | File descriptor open modes (replacing @redirfd@ flag soup).
@@ -59,13 +61,26 @@ defaultOpenOpts = OpenOpts { openNonBlock = False, openThenBlock = False }
 
 -- | Options controlling stdout capture ('capture').
 data CaptureOpts = CaptureOpts
-  { capChomp     :: !Bool -- ^ Strip a single trailing newline (default True)
-  , capAllowFail :: !Bool -- ^ Proceed with captured output even if child exits non-zero
+  { capChomp     :: !Bool          -- ^ Strip a single trailing newline (default True)
+  , capAllowFail :: !Bool          -- ^ Proceed with captured output even if child exits non-zero
+  , capMaxBytes  :: !(Maybe Word64) -- ^ Optional max bytes captured (@Nothing@ uses 'defaultCaptureMaxBytes'; @Just maxBound@ = unlimited)
   }
   deriving (Eq, Show)
 
+-- | Default safety byte cap for @capture@ when @max_bytes@ is omitted (16 MiB).
+defaultCaptureMaxBytes :: Word64
+defaultCaptureMaxBytes = 16 * 1024 * 1024
+
+-- | Default safety byte cap for @stdin.read@ and @each_line@ (64 MiB).
+defaultStreamMaxBytes :: Word64
+defaultStreamMaxBytes = 64 * 1024 * 1024
+
 defaultCaptureOpts :: CaptureOpts
-defaultCaptureOpts = CaptureOpts { capChomp = True, capAllowFail = False }
+defaultCaptureOpts = CaptureOpts
+  { capChomp     = True
+  , capAllowFail = False
+  , capMaxBytes  = Nothing
+  }
 
 -- | File descriptor advisory lock mode (@flock(2)@).
 data LockMode
@@ -141,7 +156,7 @@ data LandlockAccess
   | LLReadExec
   | LLReadWrite
   | LLReadWriteExec
-  deriving (Eq, Show)
+  deriving (Eq, Ord, Show)
 
 landlockAccessToCInt :: LandlockAccess -> CInt
 landlockAccessToCInt = \case
@@ -156,7 +171,7 @@ data LandlockNetKind
   | LLConnectTcp
   | LLBindUdp
   | LLConnectUdp
-  deriving (Eq, Show)
+  deriving (Eq, Ord, Show)
 
 landlockNetToCInt :: LandlockNetKind -> CInt
 landlockNetToCInt = \case
@@ -177,7 +192,7 @@ data LandlockRule val
   | LLNet !LandlockNetKind !Int
   | LLNetNone
   | LLScope !LandlockScope
-  deriving (Eq, Show, Functor)
+  deriving (Eq, Ord, Show, Functor)
 
 -- | Common Linux capabilities for @sec.cap_drop@.
 data Cap
@@ -267,7 +282,7 @@ data SeccompProfile
   = SeccompNoPtrace
   | SeccompNoIoUring
   | SeccompHardened
-  deriving (Eq, Show)
+  deriving (Eq, Ord, Show)
 
 seccompProfileToCInt :: SeccompProfile -> CInt
 seccompProfileToCInt = \case
@@ -285,7 +300,7 @@ seccompProfileName = \case
 data SeccompSpec val
   = SeccompByProfile !SeccompProfile
   | SeccompByFile !val
-  deriving (Eq, Show, Functor)
+  deriving (Eq, Ord, Show, Functor)
 
 -- | Command argument: either a single scalar word or a spliced 0..N list.
 data Arg val listVal

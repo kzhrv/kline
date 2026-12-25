@@ -13,6 +13,10 @@ module Kline.Frontend.Check
   ( VarKind (..)
   , PrivState (..)
   , SecState (..)
+  , FdTag (..)
+  , FdEntry (..)
+  , FdState (..)
+  , Typestate (..)
   , CheckedVal (..)
   , CheckedList (..)
   , CheckedArg (..)
@@ -26,7 +30,10 @@ module Kline.Frontend.Check
   , CheckEnv (..)
   , initialEnv
   , initialSecState
+  , initialFdState
+  , initialTypestate
   , secStateAfterOpens
+  , fdStateAfterOpens
   , checkScript
   , checkModule
   , checkPrefixScript
@@ -50,62 +57,10 @@ import Kline.Frontend.AST
 import Kline.Frontend.Meta (Meta, metaText, metaTextList)
 import Kline.Frontend.Span (Diag (..), Located (..), Span)
 import Kline.Types
+import Kline.Typestate
 
 data VarKind = KindScalar | KindList
   deriving (Eq, Show)
-
-data PrivState = PrivNormal | PrivUnpriv
-  deriving (Eq, Show)
-
--- | Monotonic Linux security typestate tracked statically along every
--- continuation path and joined conservatively across @splice@ branches.
-data SecState = SecState
-  { secNoNewPrivs   :: !Bool
-  , secPriv         :: !PrivState
-  , secKeptNetBind  :: !Bool
-  , secHasUtsNs     :: !Bool
-  , secHasMountNs   :: !Bool
-  , secHasNetNs     :: !Bool
-  , secUserNsCaps   :: !Bool
-  , secCapsDropped  :: !Bool
-  , secLandlocked   :: !Bool
-  , secNetDenied    :: !Bool
-  , secSeccomped    :: !Bool
-  , secMountBlocked :: !Bool
-  }
-  deriving (Eq, Show)
-
-initialSecState :: SecState
-initialSecState = SecState
-  { secNoNewPrivs   = False
-  , secPriv         = PrivNormal
-  , secKeptNetBind  = False
-  , secHasUtsNs     = False
-  , secHasMountNs   = False
-  , secHasNetNs     = False
-  , secUserNsCaps   = False
-  , secCapsDropped  = False
-  , secLandlocked   = False
-  , secNetDenied    = False
-  , secSeccomped    = False
-  , secMountBlocked = False
-  }
-
-joinSec :: SecState -> SecState -> SecState
-joinSec a b = SecState
-  { secNoNewPrivs   = secNoNewPrivs a && secNoNewPrivs b
-  , secPriv         = if secPriv a == PrivUnpriv || secPriv b == PrivUnpriv then PrivUnpriv else PrivNormal
-  , secKeptNetBind  = secKeptNetBind a && secKeptNetBind b
-  , secHasUtsNs     = secHasUtsNs a && secHasUtsNs b
-  , secHasMountNs   = secHasMountNs a && secHasMountNs b
-  , secHasNetNs     = secHasNetNs a && secHasNetNs b
-  , secUserNsCaps   = secUserNsCaps a && secUserNsCaps b
-  , secCapsDropped  = secCapsDropped a || secCapsDropped b
-  , secLandlocked   = secLandlocked a && secLandlocked b
-  , secNetDenied    = secNetDenied a || secNetDenied b
-  , secSeccomped    = secSeccomped a && secSeccomped b
-  , secMountBlocked = secMountBlocked a || secMountBlocked b
-  }
 
 -- | Advance the monotonic Linux security typestate across a single checked
 -- open operation (single source of truth shared by 'checkOneOpen' and
@@ -113,39 +68,17 @@ joinSec a b = SecState
 stepSecState :: SecState -> CheckedOpen -> SecState
 stepSecState sec = \case
   ONoNewPrivs ->
-    sec { secNoNewPrivs = True }
+    stepNoNewPrivs sec
   OLandlock rules ->
-    let hasNetNone = any (\case LLNetNone -> True; _ -> False) rules
-        hasTcpBind = any (\case LLNet LLBindTcp _ -> True; _ -> False) rules
-    in sec
-      { secLandlocked = True
-      , secNetDenied  = secNetDenied sec || (hasNetNone && not hasTcpBind)
-      }
+    either (const sec) id (checkStepLandlock rules sec)
   OUidGid _ _ ->
-    sec { secPriv = PrivUnpriv, secUserNsCaps = False }
+    stepUidGid sec
   OCapDrop keep ->
-    sec
-      { secKeptNetBind = (secPriv sec == PrivNormal || secHasNetNs sec) && (CapNetBindService `elem` keep)
-      , secUserNsCaps  = False
-      , secCapsDropped = CapSysAdmin `notElem` keep
-      }
+    either (const sec) id (checkStepCapDrop keep sec)
   OSeccomp spec ->
-    let blocksMount = case spec of
-          SeccompByProfile SeccompHardened -> True
-          _                                -> False
-    in sec
-      { secSeccomped    = True
-      , secMountBlocked = secMountBlocked sec || blocksMount
-      }
+    either (const sec) id (checkStepSeccomp spec sec)
   OUnshare nss _ ->
-    let enteredUser = NsUser `elem` nss
-    in sec
-      { secHasUtsNs    = secHasUtsNs sec || (NsUts `elem` nss)
-      , secHasMountNs  = secHasMountNs sec || (NsMount `elem` nss)
-      , secHasNetNs    = secHasNetNs sec || (NsNet `elem` nss)
-      , secUserNsCaps  = if enteredUser then True else secUserNsCaps sec
-      , secCapsDropped = if enteredUser then False else secCapsDropped sec
-      }
+    either (const sec) id (checkStepUnshare nss sec)
   OSplice _ thn els ->
     joinSec (secStateAfterOpens sec thn) (secStateAfterOpens sec els)
   OSpliceMatch _ arms def ->
@@ -158,6 +91,32 @@ stepSecState sec = \case
 -- sequence (used e.g. by interactive @scope from-entry@).
 secStateAfterOpens :: SecState -> [CheckedOpen] -> SecState
 secStateAfterOpens = foldl stepSecState
+
+-- | Advance static file-descriptor typestate across a single checked open op.
+stepFdState :: FdState -> CheckedOpen -> FdState
+stepFdState fdSt = \case
+  OFdOpen fd _ _ _      -> either (const fdSt) id (checkStepFdOpen fd fdSt)
+  OFdCopy dst src       -> either (const fdSt) id (checkStepFdCopy dst src fdSt)
+  OFdMove dst src       -> either (const fdSt) id (checkStepFdMove dst src fdSt)
+  OFdSwap a b           -> either (const fdSt) id (checkStepFdSwap a b fdSt)
+  OFdClose fd           -> either (const fdSt) id (checkStepFdClose fd fdSt)
+  OFdCloseFrom fd       -> either (const fdSt) id (checkStepFdCloseFrom fd fdSt)
+  OFdHeredoc fd _       -> either (const fdSt) id (checkStepFdHeredoc fd fdSt)
+  OFdLock fd _ _        -> either (const fdSt) id (checkStepFdLock fd fdSt)
+  OFdListenTcp fd _ _ _ -> either (const fdSt) id (checkStepFdListenUnix fd fdSt)
+  OFdListenUnix fd _ _  -> either (const fdSt) id (checkStepFdListenUnix fd fdSt)
+  OSplice _ thn els ->
+    joinFd (fdStateAfterOpens fdSt thn) (fdStateAfterOpens fdSt els)
+  OSpliceMatch _ arms def ->
+    foldl (\acc (_, ops) -> joinFd acc (fdStateAfterOpens fdSt ops))
+      (fdStateAfterOpens fdSt def)
+      arms
+  _ -> fdSt
+
+-- | Replay the static file-descriptor typestate transition of a checked open
+-- sequence.
+fdStateAfterOpens :: FdState -> [CheckedOpen] -> FdState
+fdStateAfterOpens = foldl stepFdState
 
 data CheckedVal
   = CValLit !Text
@@ -259,7 +218,7 @@ data CheckedTerm
   | TOrElse !CheckedClosed !CheckedClosed
   | TBranchTail !CheckedCond !CheckedClosed !CheckedClosed
   | TMatchTail !CheckedVal ![([CheckedVal], CheckedClosed)] !CheckedClosed
-  | TRepeatWhile ![Int] !CheckedClosed
+  | TRepeatWhile !(Maybe Int) ![Int] !CheckedClosed
   | TPipeAll ![CheckedClosed]
   | TForList !(Maybe Int) !Text !CheckedList !CheckedClosed
   | TForStdin !Text !CheckedVal !CheckedClosed
@@ -286,6 +245,7 @@ data CheckEnv = CheckEnv
   , ceActiveDefs :: !(Set Text)
   , ceMeta       :: !Meta
   , ceSec        :: !SecState
+  , ceFd         :: !FdState
   }
 
 initialEnv :: CheckEnv
@@ -295,7 +255,11 @@ initialEnv = CheckEnv
   , ceActiveDefs = Set.empty
   , ceMeta       = Map.empty
   , ceSec        = initialSecState
+  , ceFd         = initialFdState
   }
+
+childCheckEnv :: CheckEnv -> CheckEnv
+childCheckEnv env = env { ceFd = fdForChild (ceFd env) }
 
 -- | Typecheck and phase-check a parsed single-entry @.kl@ script.
 checkScript :: Script -> Either Diag CheckedClosed
@@ -432,7 +396,10 @@ checkClosed blockSp env0 stmts0 = go env0 stmts0 []
 
       StmtOr blocks -> do
         ensureFinal sp "or" rest
-        cs <- mapM (checkClosed sp env) blocks
+        let checkOrBlocks []       = Right []
+            checkOrBlocks [lastB]  = (: []) <$> checkClosed sp env lastB
+            checkOrBlocks (b : bs) = (:) <$> checkClosed sp (childCheckEnv env) b <*> checkOrBlocks bs
+        cs <- checkOrBlocks blocks
         case cs of
           [a, b] -> Right (CheckedClosed (reverse acc) (TOrElse a b))
           (a : b : more) ->
@@ -442,10 +409,13 @@ checkClosed blockSp env0 stmts0 = go env0 stmts0 []
                  _                     -> Right (CheckedClosed (reverse acc) (TOrElse a b))
           _ -> Left (Diag sp "'or' requires at least two blocks")
 
-      StmtRepeat okCodes body -> do
+      StmtRepeat mMax okCodes body -> do
         ensureFinal sp "repeat" rest
-        c <- checkClosed sp env body
-        Right (CheckedClosed (reverse acc) (TRepeatWhile okCodes c))
+        case mMax of
+          Just n | n < 1 -> Left (Diag sp ("'repeat max' must be >= 1, got " <> T.pack (show n)))
+          _              -> pure ()
+        c <- checkClosed sp (childCheckEnv env) body
+        Right (CheckedClosed (reverse acc) (TRepeatWhile mMax okCodes c))
 
       -- Final bare command => implicit `exec`! Non-final bare command => error!
       StmtBare prog args -> case rest of
@@ -480,25 +450,28 @@ checkClosed blockSp env0 stmts0 = go env0 stmts0 []
 
       -- `pipe` with 2+ blocks in tail position => variadic pipeline
       StmtPipe Nothing blocks | length blocks >= 2 && null rest -> do
-        cs <- mapM (checkClosed sp env) blocks
+        let checkStages []       = Right []
+            checkStages [finalB] = (: []) <$> checkClosed sp env finalB
+            checkStages (b : bs) = (:) <$> checkClosed sp (childCheckEnv env) b <*> checkStages bs
+        cs <- checkStages blocks
         Right (CheckedClosed (reverse acc) (TPipeAll cs))
 
       -- `for` in tail position => tail loop
       StmtForList (Located _ var) lst mjobs body | null rest -> do
         cl <- checkList env lst
         checkJobs sp mjobs
-        let env' = bindScalar var env
+        let env' = bindScalar var (childCheckEnv env)
         cb <- checkClosed sp env' body
         Right (CheckedClosed (reverse acc) (TForList mjobs var cl cb))
 
       StmtForStdin (Located _ var) delim body | null rest -> do
         cd <- checkVal env delim
-        let env' = bindScalar var env
+        let env' = bindScalar var (childCheckEnv env)
         cb <- checkClosed sp env' body
         Right (CheckedClosed (reverse acc) (TForStdin var cd cb))
 
       StmtTimeout ms sig body | null rest -> do
-        cb <- checkClosed sp env body
+        cb <- checkClosed sp (childCheckEnv env) body
         Right (CheckedClosed (reverse acc) (TTimeout ms sig cb))
 
       -- Open `each` / `each_line` must have a continuation!
@@ -548,116 +521,105 @@ checkOneOpen sp env = \case
   StmtEnvUnset k   -> Right ([OEnvUnset k], env)
   StmtEnvClear ks  -> Right ([OEnvClear ks], env)
   StmtEnvLoad p o  -> (\c -> ([OEnvLoad c o], env)) <$> checkVal env p
-  StmtFdOpen f m o p -> (\c -> ([OFdOpen f m o c], env)) <$> checkVal env p
-  StmtFdCopy d s   -> Right ([OFdCopy d s], env)
-  StmtFdMove d s   -> Right ([OFdMove d s], env)
-  StmtFdSwap a b   -> Right ([OFdSwap a b], env)
-  StmtFdClose f    -> Right ([OFdClose f], env)
-  StmtFdCloseFrom f -> Right ([OFdCloseFrom f], env)
-  StmtFdHeredoc f v -> (\c -> ([OFdHeredoc f c], env)) <$> checkVal env v
-  StmtFdLock f m nb -> Right ([OFdLock f m nb], env)
+  StmtFdOpen f m o p -> do
+    fd' <- liftTypestate sp (checkStepFdOpen f (ceFd env))
+    c   <- checkVal env p
+    Right ([OFdOpen f m o c], env { ceFd = fd' })
+  StmtFdCopy d s -> do
+    fd' <- liftTypestate sp (checkStepFdCopy d s (ceFd env))
+    Right ([OFdCopy d s], env { ceFd = fd' })
+  StmtFdMove d s -> do
+    fd' <- liftTypestate sp (checkStepFdMove d s (ceFd env))
+    Right ([OFdMove d s], env { ceFd = fd' })
+  StmtFdSwap a b -> do
+    fd' <- liftTypestate sp (checkStepFdSwap a b (ceFd env))
+    Right ([OFdSwap a b], env { ceFd = fd' })
+  StmtFdClose f -> do
+    fd' <- liftTypestate sp (checkStepFdClose f (ceFd env))
+    Right ([OFdClose f], env { ceFd = fd' })
+  StmtFdCloseFrom f -> do
+    fd' <- liftTypestate sp (checkStepFdCloseFrom f (ceFd env))
+    Right ([OFdCloseFrom f], env { ceFd = fd' })
+  StmtFdHeredoc f v -> do
+    fd' <- liftTypestate sp (checkStepFdHeredoc f (ceFd env))
+    c   <- checkVal env v
+    Right ([OFdHeredoc f c], env { ceFd = fd' })
+  StmtFdLock f m nb -> do
+    fd' <- liftTypestate sp (checkStepFdLock f (ceFd env))
+    Right ([OFdLock f m nb], env { ceFd = fd' })
 
   StmtFdListenTcp fd host port backlog -> do
-    let sec = ceSec env
-    if secNetDenied sec
-      then Left (Diag sp "typestate error: 'fd.listen_tcp' cannot appear after 'sec.landlock { net none }' (pre-bind sockets before locking down networking)")
-      else if port > 0 && port < 1024 && (secPriv sec == PrivUnpriv || secCapsDropped sec) && not (secKeptNetBind sec) && not (secHasNetNs sec)
-        then Left (Diag sp "typestate error: 'fd.listen_tcp' on privileged port <1024 cannot appear after 'sec.uidgid' or 'sec.cap_drop' (bind before dropping privileges or keep NET_BIND_SERVICE)")
-        else do
-          ch <- checkVal env host
-          Right ([OFdListenTcp fd ch port backlog], env)
+    ts' <- liftTypestate sp (checkStepFdListenTcp fd port (Typestate (ceSec env) (ceFd env)))
+    ch  <- checkVal env host
+    Right ([OFdListenTcp fd ch port backlog], env { ceSec = tsSec ts', ceFd = tsFd ts' })
 
   StmtFdListenUnix fd path backlog -> do
-    cp <- checkVal env path
-    Right ([OFdListenUnix fd cp backlog], env)
+    fd' <- liftTypestate sp (checkStepFdListenUnix fd (ceFd env))
+    cp  <- checkVal env path
+    Right ([OFdListenUnix fd cp backlog], env { ceFd = fd' })
 
   StmtNoNewPrivs ->
-    let op = ONoNewPrivs
-    in Right ([op], env { ceSec = stepSecState (ceSec env) op })
+    Right ([ONoNewPrivs], env { ceSec = stepNoNewPrivs (ceSec env) })
 
   StmtLandlock rules -> do
-    if not (secNoNewPrivs (ceSec env))
-      then Left (Diag sp "typestate error: 'sec.landlock' requires 'sec.no_new_privs' first")
-      else if null rules
-        then Left (Diag sp "'sec.landlock' requires at least one rule")
-        else do
-          crules <- mapM (checkLandlockRule env) rules
-          let op = OLandlock crules
-          Right ([op], env { ceSec = stepSecState (ceSec env) op })
+    sec'   <- liftTypestate sp (checkStepLandlock rules (ceSec env))
+    crules <- mapM (checkLandlockRule env) rules
+    Right ([OLandlock crules], env { ceSec = sec' })
 
   StmtRlimit lims -> Right ([ORlimit lims], env)
 
   StmtUidGid u g -> do
     cu <- checkVal env u
     cg <- checkVal env g
-    let op = OUidGid cu cg
-    Right ([op], env { ceSec = stepSecState (ceSec env) op })
+    Right ([OUidGid cu cg], env { ceSec = stepUidGid (ceSec env) })
 
-  StmtCapDrop keep ->
-    let sec = ceSec env
-    in if secPriv sec == PrivUnpriv && not (secUserNsCaps sec)
-         then Left (Diag sp "typestate error: 'sec.cap_drop' cannot appear after 'sec.uidgid'")
-         else
-           let op = OCapDrop keep
-           in Right ([op], env { ceSec = stepSecState sec op })
+  StmtCapDrop keep -> do
+    sec' <- liftTypestate sp (checkStepCapDrop keep (ceSec env))
+    Right ([OCapDrop keep], env { ceSec = sec' })
 
-  StmtSeccomp spec ->
-    if not (secNoNewPrivs (ceSec env))
-      then Left (Diag sp "typestate error: 'sec.seccomp' requires 'sec.no_new_privs' first")
-      else do
-        cspec <- case spec of
-          SeccompByProfile p -> Right (SeccompByProfile p)
-          SeccompByFile fp   -> SeccompByFile <$> checkVal env fp
-        let op = OSeccomp cspec
-        Right ([op], env { ceSec = stepSecState (ceSec env) op })
+  StmtSeccomp spec -> do
+    sec'  <- liftTypestate sp (checkStepSeccomp spec (ceSec env))
+    cspec <- case spec of
+      SeccompByProfile p -> Right (SeccompByProfile p)
+      SeccompByFile fp   -> SeccompByFile <$> checkVal env fp
+    Right ([OSeccomp cspec], env { ceSec = sec' })
 
-  StmtUnshare nss mapRoot ->
-    let sec = ceSec env
-    in if (secPriv sec == PrivUnpriv || secCapsDropped sec) && not (secUserNsCaps sec) && NsUser `notElem` nss
-         then Left (Diag sp "typestate error: unprivileged 'ns.unshare' requires including 'user' namespace")
-         else
-           let op = OUnshare nss mapRoot
-           in Right ([op], env { ceSec = stepSecState sec op })
+  StmtUnshare nss mapRoot -> do
+    sec' <- liftTypestate sp (checkStepUnshare nss (ceSec env))
+    Right ([OUnshare nss mapRoot], env { ceSec = sec' })
 
-  StmtHostname h ->
-    let sec = ceSec env
-    in if secPriv sec == PrivUnpriv && not (secHasUtsNs sec)
-         then Left (Diag sp "typestate error: 'ns.hostname' after 'sec.uidgid' requires 'ns.unshare ... uts'")
-         else if secCapsDropped sec
-           then Left (Diag sp "typestate error: 'ns.hostname' cannot appear after 'sec.cap_drop' without SYS_ADMIN")
-           else do
-             ch <- checkVal env h
-             Right ([OHostname ch], env)
+  StmtHostname h -> do
+    sec' <- liftTypestate sp (checkStepHostname (ceSec env))
+    ch   <- checkVal env h
+    Right ([OHostname ch], env { ceSec = sec' })
 
   StmtMountTmpfs target msz -> do
-    checkMountOp "ns.tmpfs" sp (ceSec env)
-    ct <- checkVal env target
-    Right ([OMountTmpfs ct msz], env)
+    sec' <- liftTypestate sp (checkStepMountOp "ns.tmpfs" (ceSec env))
+    ct   <- checkVal env target
+    Right ([OMountTmpfs ct msz], env { ceSec = sec' })
 
   StmtMountBind src dst ro -> do
     let opName = if ro then "ns.bind_ro" else "ns.bind_rw"
-    checkMountOp opName sp (ceSec env)
-    cs <- checkVal env src
-    cd <- checkVal env dst
-    Right ([OMountBind cs cd ro], env)
+    sec' <- liftTypestate sp (checkStepMountOp opName (ceSec env))
+    cs   <- checkVal env src
+    cd   <- checkVal env dst
+    Right ([OMountBind cs cd ro], env { ceSec = sec' })
 
-  StmtMountSymlink tgt lnk ->
-    if not (secHasMountNs (ceSec env))
-      then Left (Diag sp "typestate error: 'ns.symlink' requires 'ns.unshare ... mount' first")
-      else do
-        ct <- checkVal env tgt
-        cl <- checkVal env lnk
-        Right ([OMountSymlink ct cl], env)
+  StmtMountSymlink tgt lnk -> do
+    sec' <- liftTypestate sp (checkStepMountSymlink (ceSec env))
+    ct   <- checkVal env tgt
+    cl   <- checkVal env lnk
+    Right ([OMountSymlink ct cl], env { ceSec = sec' })
 
   StmtPivotRoot nr -> do
-    checkMountOp "ns.pivot_root" sp (ceSec env)
-    cn <- checkVal env nr
-    Right ([OPivotRoot cn], env)
+    sec' <- liftTypestate sp (checkStepMountOp "ns.pivot_root" (ceSec env))
+    cn   <- checkVal env nr
+    Right ([OPivotRoot cn], env { ceSec = sec' })
 
   StmtMountRemountRo tgt -> do
-    checkMountOp "ns.remount_ro" sp (ceSec env)
-    ct <- checkVal env tgt
-    Right ([OMountRemountRo ct], env)
+    sec' <- liftTypestate sp (checkStepMountOp "ns.remount_ro" (ceSec env))
+    ct   <- checkVal env tgt
+    Right ([OMountRemountRo ct], env { ceSec = sec' })
 
   StmtMeta _    -> Left (Diag sp "'meta' blocks must appear at the top level of a script")
   StmtEntry _ _ -> Left (Diag sp "'entry' blocks must appear at the top level of a script")
@@ -671,7 +633,7 @@ checkOneOpen sp env = \case
   StmtLet binds -> checkLetBindings env binds
 
   StmtGuard neg body -> do
-    cb <- checkClosed sp env body
+    cb <- checkClosed sp (childCheckEnv env) body
     Right ([OGuard neg cb], env)
 
   StmtRun prog args -> do
@@ -680,16 +642,16 @@ checkOneOpen sp env = \case
     Right ([OGuard False (CheckedClosed [] (TExec p as))], env)
 
   StmtTry mvar body -> do
-    cb <- checkClosed sp env body
+    cb <- checkClosed sp (childCheckEnv env) body
     let (mn, env') = bindOptionalScalar mvar env
     Right ([OTry mn cb], env')
 
   StmtIf cond thn mels -> do
     c <- checkCond env cond
-    t <- checkClosed sp env thn
+    t <- checkClosed sp (childCheckEnv env) thn
     e <- case mels of
       Nothing -> Right (CheckedClosed [] (TExit 0))
-      Just bs -> checkClosed sp env bs
+      Just bs -> checkClosed sp (childCheckEnv env) bs
     Right ([OBranch Nothing c t e], env)
 
   StmtSplice cond thn mels -> do
@@ -699,15 +661,16 @@ checkOneOpen sp env = \case
       Nothing -> Right ([], env)
       Just bs -> checkOpenSeq env bs
     let mergedSec = joinSec (ceSec envT) (ceSec envE)
-    Right ([OSplice c tOpens eOpens], env { ceSec = mergedSec })
+        mergedFd  = joinFd  (ceFd envT)  (ceFd envE)
+    Right ([OSplice c tOpens eOpens], env { ceSec = mergedSec, ceFd = mergedFd })
 
   StmtMatch scrut arms -> do
     cScrut <- checkVal env scrut
     (valArms, mDef) <- splitMatchArms arms
-    cArms <- mapM (\(ps, bs) -> (,) <$> mapM (checkVal env) ps <*> checkClosed sp env bs) valArms
+    cArms <- mapM (\(ps, bs) -> (,) <$> mapM (checkVal env) ps <*> checkClosed sp (childCheckEnv env) bs) valArms
     cDef <- case mDef of
       Nothing -> Right (CheckedClosed [] (TExit 0))
-      Just bs -> checkClosed sp env bs
+      Just bs -> checkClosed sp (childCheckEnv env) bs
     Right ([OMatch Nothing cScrut cArms cDef], env)
 
   StmtSpliceMatch scrut arms -> do
@@ -716,30 +679,31 @@ checkOneOpen sp env = \case
     checkedArms <- mapM (\(ps, bs) -> do
       cps <- mapM (checkVal env) ps
       (opens, envArm) <- checkOpenSeq env bs
-      Right (cps, opens, ceSec envArm)) valArms
-    (defOpens, baseSec) <- case mDef of
+      Right (cps, opens, ceSec envArm, ceFd envArm)) valArms
+    (defOpens, baseSec, baseFd) <- case mDef of
       Just bs -> do
         (opens, envDef) <- checkOpenSeq env bs
-        Right (opens, ceSec envDef)
+        Right (opens, ceSec envDef, ceFd envDef)
       Nothing ->
-        -- No `_` arm => unmatched values fall through with pre-match SecState!
-        Right ([], ceSec env)
-    let mergedSec = foldl (\acc (_, _, s) -> joinSec acc s) baseSec checkedArms
-        cArms     = [(cps, opens) | (cps, opens, _) <- checkedArms]
-    Right ([OSpliceMatch cScrut cArms defOpens], env { ceSec = mergedSec })
+        -- No `_` arm => unmatched values fall through with pre-match SecState/FdState!
+        Right ([], ceSec env, ceFd env)
+    let mergedSec = foldl (\acc (_, _, s, _) -> joinSec acc s) baseSec checkedArms
+        mergedFd  = foldl (\acc (_, _, _, f) -> joinFd  acc f) baseFd  checkedArms
+        cArms     = [(cps, opens) | (cps, opens, _, _) <- checkedArms]
+    Right ([OSpliceMatch cScrut cArms defOpens], env { ceSec = mergedSec, ceFd = mergedFd })
 
   StmtPipe mvar [prod] -> do
-    cp <- checkClosed sp env prod
+    cp <- checkClosed sp (childCheckEnv env) prod
     let (mn, env') = bindOptionalScalar mvar env
     Right ([OPipe mn cp], env')
   StmtPipe Nothing blocks -> do
-    cs <- mapM (checkClosed sp env) blocks
+    cs <- mapM (checkClosed sp (childCheckEnv env)) blocks
     Right ([OGuard False (CheckedClosed [] (TPipeAll cs))], env)
   StmtPipe (Just (Located vsp _)) _ ->
     Left (Diag vsp "'pipe VAR = { ... }' binds a single producer PID and accepts only one block")
 
   StmtSpawn mvar body -> do
-    cb <- checkClosed sp env body
+    cb <- checkClosed sp (childCheckEnv env) body
     let (mn, env') = bindOptionalScalar mvar env
     Right ([OSpawn mn cb], env')
 
@@ -751,29 +715,29 @@ checkOneOpen sp env = \case
   StmtForList (Located _ var) lst mjobs body -> do
     cl <- checkList env lst
     checkJobs sp mjobs
-    cb <- checkClosed sp (bindScalar var env) body
+    cb <- checkClosed sp (bindScalar var (childCheckEnv env)) body
     Right ([OGuard False (CheckedClosed [] (TForList mjobs var cl cb))], env)
 
   StmtForStdin (Located _ var) delim body -> do
     cd <- checkVal env delim
-    cb <- checkClosed sp (bindScalar var env) body
+    cb <- checkClosed sp (bindScalar var (childCheckEnv env)) body
     Right ([OGuard False (CheckedClosed [] (TForStdin var cd cb))], env)
 
   StmtEach (Located _ var) lst mjobs -> do
     cl <- checkList env lst
     checkJobs sp mjobs
-    Right ([OEach mjobs var cl], bindScalar var env)
+    Right ([OEach mjobs var cl], bindScalar var (childCheckEnv env))
 
   StmtEachLine (Located _ var) delim -> do
     cd <- checkVal env delim
-    Right ([OEachLine var cd], bindScalar var env)
+    Right ([OEachLine var cd], bindScalar var (childCheckEnv env))
 
   StmtDefer cleanup -> do
-    cc <- checkClosed sp env cleanup
+    cc <- checkClosed sp (childCheckEnv env) cleanup
     Right ([ODefer cc], env)
 
   StmtTimeout ms sig body -> do
-    cb <- checkClosed sp env body
+    cb <- checkClosed sp (childCheckEnv env) body
     Right ([OTimeout ms sig cb], env)
 
   StmtTryExec sub -> do
@@ -786,10 +750,10 @@ checkOneOpen sp env = \case
     Right ([OChain p as], env)
 
   -- Terminals forbidden in strictly open prefix contexts (e.g. inside `splice`)
-  StmtExec _ _   -> Left (Diag sp "'exec' is a terminal action and cannot appear inside an open prefix (such as 'splice')")
-  StmtExit _     -> Left (Diag sp "'exit' is a terminal action and cannot appear inside an open prefix (such as 'splice')")
-  StmtOr _       -> Left (Diag sp "'or' is a terminal action and cannot appear inside an open prefix (such as 'splice')")
-  StmtRepeat _ _ -> Left (Diag sp "'repeat' is a terminal action and cannot appear inside an open prefix (such as 'splice')")
+  StmtExec _ _     -> Left (Diag sp "'exec' is a terminal action and cannot appear inside an open prefix (such as 'splice')")
+  StmtExit _       -> Left (Diag sp "'exit' is a terminal action and cannot appear inside an open prefix (such as 'splice')")
+  StmtOr _         -> Left (Diag sp "'or' is a terminal action and cannot appear inside an open prefix (such as 'splice')")
+  StmtRepeat _ _ _ -> Left (Diag sp "'repeat' is a terminal action and cannot appear inside an open prefix (such as 'splice')")
   StmtBare prog _ ->
     let hint = case locVal prog of
           ValLit w -> " '" <> w <> "'"
@@ -814,7 +778,7 @@ checkLetBindings env0 = foldM step ([], env0)
         md <- traverse (checkVal env) mdef
         Right (acc ++ [OLetScalar name (CRhsEnvGet ev md doTake)], bindScalar name env)
       RhsCapture opts body -> do
-        cb <- checkClosed sp env body
+        cb <- checkClosed sp (childCheckEnv env) body
         Right (acc ++ [OLetScalar name (CRhsCapture opts cb)], bindScalar name env)
       RhsReadStdin chomp ->
         Right (acc ++ [OLetScalar name (CRhsReadStdin chomp)], bindScalar name env)
@@ -840,7 +804,7 @@ checkLetBindings env0 = foldM step ([], env0)
 
 checkCond :: CheckEnv -> Located CondExpr -> Either Diag CheckedCond
 checkCond env (Located sp c) = case c of
-  CondExprBlock bs -> CCondBlock <$> checkClosed sp env bs
+  CondExprBlock bs -> CCondBlock <$> checkClosed sp (childCheckEnv env) bs
   CondExprEq a b   -> CCondEq <$> checkVal env a <*> checkVal env b
   CondExprNeq a b  -> CCondNeq <$> checkVal env a <*> checkVal env b
   CondExprNot sub  -> CCondNot <$> checkCond env sub
@@ -887,15 +851,8 @@ checkList env (Located sp expr) = case expr of
       let prefixLit = if null acc then [] else [CListLit (reverse acc)]
       in prefixLit ++ [cl] ++ coalesce [] rest
 
-checkMountOp :: Text -> Span -> SecState -> Either Diag ()
-checkMountOp opName sp sec
-  | not (secHasMountNs sec) =
-      Left (Diag sp ("typestate error: '" <> opName <> "' requires 'ns.unshare ... mount' first"))
-  | secMountBlocked sec =
-      Left (Diag sp ("typestate error: '" <> opName <> "' cannot appear after 'sec.seccomp profile=hardened' (which denies mount/pivot_root syscalls)"))
-  | secCapsDropped sec =
-      Left (Diag sp ("typestate error: '" <> opName <> "' cannot appear after 'sec.cap_drop' without SYS_ADMIN"))
-  | otherwise = Right ()
+liftTypestate :: Span -> Either Text a -> Either Diag a
+liftTypestate sp = either (Left . Diag sp) Right
 
 checkArg :: CheckEnv -> ArgExpr -> Either Diag CheckedArg
 checkArg env (ArgExprVal v)    = CArgVal <$> checkVal env v

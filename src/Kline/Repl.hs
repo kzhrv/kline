@@ -112,7 +112,9 @@ import Kline.Frontend.Check
   , checkClosed
   , checkLetBindings
   , checkOpenSeq
+  , fdStateAfterOpens
   , initialEnv
+  , initialFdState
   , initialSecState
   , secStateAfterOpens
   , selectEntry
@@ -284,6 +286,7 @@ hostCheckEnv st = initialEnv
   , ceDefs = rsHostDefs st
   , ceMeta = rsHostMeta st
   , ceSec  = initialSecState
+  , ceFd   = initialFdState
   }
   where
     bindingKind (ReplScalar _ _) = KindScalar
@@ -331,8 +334,9 @@ bindHostVar k b st =
 envAfterOpens :: CheckEnv -> [CheckedOpen] -> CheckEnv
 envAfterOpens env0 ops =
   let sec' = secStateAfterOpens (ceSec env0) ops
+      fd'  = fdStateAfterOpens (ceFd env0) ops
       vars' = foldl stepVar (ceVars env0) ops
-  in env0 { ceVars = vars', ceSec = sec' }
+  in env0 { ceVars = vars', ceSec = sec', ceFd = fd' }
   where
     stepVar vs = \case
       OLetScalar n _     -> Map.insert n KindScalar vs
@@ -2485,7 +2489,7 @@ varsInClosed (CheckedClosed opens term) =
         TOrElse a b        -> Set.union (varsInClosed a) (varsInClosed b)
         TBranchTail c t e  -> Set.unions [varsInCond c, varsInClosed t, varsInClosed e]
         TMatchTail s as d  -> Set.unions ([varsInVal s, varsInClosed d] ++ [Set.union (Set.unions (map varsInVal ps)) (varsInClosed b) | (ps, b) <- as])
-        TRepeatWhile _ c   -> varsInClosed c
+        TRepeatWhile _ _ c -> varsInClosed c
         TPipeAll cs        -> Set.unions (map varsInClosed cs)
         TForList _ v l c   -> Set.union (varsInList l) (Set.delete v (varsInClosed c))
         TForStdin v d c    -> Set.union (varsInVal d) (Set.delete v (varsInClosed c))

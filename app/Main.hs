@@ -25,8 +25,9 @@ import System.Environment (getArgs)
 import System.Exit (ExitCode (..), exitWith)
 import System.IO (hIsTerminalDevice, hPutStrLn, stderr, stdin)
 
-import Kline.Backend.Plan (renderPlan)
+import Kline.Backend.Plan (planSha256, renderPlan)
 import Kline.Backend.Posix (runPosix)
+import Kline.Backend.Verify (VerifySummary (..), verifyReport)
 import Kline.Frontend.AST (Script (..), Stmt (..))
 import Kline.Frontend.Check
   ( CheckedClosed (..)
@@ -60,8 +61,8 @@ usage = unlines
   , "  kline <script.kl> [args...]                       Run a .kl script (shebang-compatible)"
   , "  kline run [--entry=<name>] <script.kl> [args...]  Run a .kl script or recipe entry"
   , "  kline -c <script> [args...]                       Run an inline .kl script"
-  , "  kline check [--prefix] <script.kl|->              Parse and statically verify a script/prefix"
-  , "  kline plan [--entry=<name>] <script.kl|->         Show the continuation plan without running"
+  , "  kline check [--prefix|--bounded] <script.kl|->    Parse and statically verify a script/prefix"
+  , "  kline plan [--hash] [--entry=<name>] <f|->        Show the continuation plan (or SHA-256) without running"
   , "  kline meta [--kv] <script.kl|->                   Print static meta { ... } (JSON or --kv)"
   , "  kline entries <script.kl|->                       List named entry blocks in a recipe"
   ]
@@ -110,18 +111,39 @@ extractStaticMeta path = do
     step acc (Located _ (StmtMeta fields)) = Map.union (fmap locVal fields) acc
     step acc _                             = acc
 
-parseEntryFlag :: [String] -> Either String (Maybe Text, [String])
-parseEntryFlag = go Nothing
+parsePlanFlags :: [String] -> Either String (Bool, Maybe Text, [String])
+parsePlanFlags = go False Nothing
   where
-    go _      ("--entry" : name : rest) = go (Just (T.pack name)) rest
-    go _      ["--entry"]               = Left "--entry requires a name"
-    go mEntry (arg : rest)
+    go _ mEnt ("--hash" : rest) = go True mEnt rest
+    go h _ ("--entry" : name : rest) = go h (Just (T.pack name)) rest
+    go _ _ ["--entry"] = Left "--entry requires a name"
+    go h mEnt (arg : rest)
       | Just name <- stripPrefix "--entry=" arg =
           if null name
             then Left "--entry= requires a non-empty name"
-            else go (Just (T.pack name)) rest
-      | otherwise = Right (mEntry, arg : rest)
-    go mEntry [] = Right (mEntry, [])
+            else go h (Just (T.pack name)) rest
+      | otherwise = Right (h, mEnt, arg : rest)
+    go h mEnt [] = Right (h, mEnt, [])
+
+checkModuleBounded :: CheckedModule -> Either Text ()
+checkModuleBounded cm =
+  let targets = case cmDefault cm of
+        Just c  -> [("default", c)]
+        Nothing -> [(nm, c) | nm <- cmEntryOrder cm, Just c <- [Map.lookup nm (cmEntries cm)]]
+  in mapM_ checkOne targets
+  where
+    checkOne (nm, c) = case verifyReport (lowerScript c) of
+      Left errs -> Left ("entry '" <> nm <> "' verification failed: " <> T.intercalate "; " errs)
+      Right s
+        | vsHasUnboundedRepeat s ->
+            Left ("bounded check failed: entry '" <> nm <> "' contains an unbounded 'repeat' (specify 'max=N')")
+        | otherwise -> Right ()
+
+parseEntryFlag :: [String] -> Either String (Maybe Text, [String])
+parseEntryFlag args = case parsePlanFlags args of
+  Left err             -> Left err
+  Right (True, _, _)   -> Left "unknown option '--hash' for 'run'"
+  Right (False, m, rs) -> Right (m, rs)
 
 parseReplFlags :: [String] -> IO ReplConfig
 parseReplFlags = go defaultReplConfig
@@ -226,6 +248,10 @@ main = do
       code <- runPosix (map T.pack (stripLeadingDashDash rest)) (lowerScript checked)
       exitInt code
 
+    ("check" : "--bounded" : path : _) -> do
+      cm <- compileModule path
+      either dieMsg pure (checkModuleBounded cm)
+      putStrLn ((if path == "-" then "<stdin>" else path) <> ": ok (bounded)")
     ("check" : "--prefix" : "-" : _) -> do
       src <- TIO.getContents
       _ <- either dieDiag pure (parseScript "<stdin>" src >>= checkPrefixScript)
@@ -256,12 +282,14 @@ main = do
         else mapM_ TIO.putStrLn (cmEntryOrder m)
 
     ("plan" : rest) ->
-      case parseEntryFlag rest of
+      case parsePlanFlags rest of
         Left err -> dieMsg (T.pack err)
-        Right (mEntry, path : _) -> do
+        Right (wantHash, mEntry, path : _) -> do
           checked <- compileFileEntry mEntry path
-          TIO.putStr (renderPlan (lowerScript checked))
-        Right (_, []) -> do
+          if wantHash
+            then TIO.putStrLn (planSha256 (lowerScript checked))
+            else TIO.putStr (renderPlan (lowerScript checked))
+        Right (_, _, []) -> do
           hPutStrLn stderr "kline: plan requires a script path"
           hPutStrLn stderr usage
           exitWith (ExitFailure 100)

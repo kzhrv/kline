@@ -438,6 +438,13 @@ parseCaptureOpts opts = do
       _ <- expect TokEq "'='"
       b <- parseBoolLit
       parseCaptureOpts opts { capAllowFail = b }
+    TokWord "max_bytes" -> do
+      _ <- next
+      _ <- expect TokEq "'='"
+      Located qsp qw <- expectWord "byte limit (e.g. 64KiB, 1MiB, unlimited)"
+      case parseQuantity RlimAs qw of
+        Just n | n > 0 -> parseCaptureOpts opts { capMaxBytes = Just n }
+        _              -> failAt qsp ("invalid capture max_bytes: '" <> qw <> "' (expected positive size or 'unlimited')")
     _ -> pure opts
 
 -- ---------------------------------------------------------------------------
@@ -1193,15 +1200,26 @@ parseEachLine = do
 parseRepeat :: P (Located Stmt)
 parseRepeat = do
   sp <- locSpan <$> next
-  t <- peek
-  okCodes <- case locVal t of
-    TokWord "ok" -> do
-      _ <- next
-      _ <- expect TokEq "'='"
-      parseIntList
-    _ -> pure [0]
+  (okCodes, mMax) <- parseRepeatOpts ([0], Nothing)
   body <- parseBlock
-  pure (Located sp (StmtRepeat okCodes body))
+  pure (Located sp (StmtRepeat mMax okCodes body))
+  where
+    parseRepeatOpts (oks, mm) = do
+      t <- peek
+      case locVal t of
+        TokWord "ok" -> do
+          _ <- next
+          _ <- expect TokEq "'='"
+          xs <- parseIntList
+          parseRepeatOpts (xs, mm)
+        TokWord "max" -> do
+          _ <- next
+          _ <- expect TokEq "'='"
+          Located msp mw <- expectWord "positive max iterations"
+          case parseDecInt mw of
+            Just n | n >= 1 -> parseRepeatOpts (oks, Just n)
+            _               -> failAt msp ("'repeat max' must be >= 1, got '" <> mw <> "'")
+        _ -> pure (oks, mm)
 
 parseDefer :: P (Located Stmt)
 parseDefer = do

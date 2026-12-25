@@ -15,12 +15,14 @@ module Kline.Backend.Sim
   ) where
 
 import Control.Monad.State.Strict (State, get, gets, modify', put, runState)
+import Data.ByteString qualified as BS
 import Data.List (sort)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes)
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
 import Data.Word (Word64)
 import System.Posix.Types (Fd (..), FileMode)
 
@@ -28,6 +30,7 @@ import Kline.Algebra
 import Kline.Backend.Posix (matchGlob)
 import Kline.Cont (Closed)
 import Kline.Types
+import Kline.Typestate
 
 -- | Virtual command handler: takes argv (excluding prog name) and current
 -- 'MockOS', returning @(exitCode, stdoutText, updatedOS)@.
@@ -68,6 +71,10 @@ data MockOS = MockOS
   , simMounts      :: ![SimMount]
   , simCgroup      :: !(Maybe Text)
   , simCgroupKills :: ![Text]
+  , simSecState    :: !SecState
+  , simMaxSteps    :: !(Maybe Int)
+  , simSteps       :: !Int
+  , simBudgetHit   :: !Bool
   , simHandlers    :: !(Map Text SimHandler)
   }
 
@@ -124,6 +131,10 @@ defaultMockOS = MockOS
   , simMounts      = []
   , simCgroup      = Nothing
   , simCgroupKills = []
+  , simSecState    = initialSecState
+  , simMaxSteps    = Just 10000
+  , simSteps       = 0
+  , simBudgetHit   = False
   , simHandlers    = defaultHandlers
   }
 
@@ -132,29 +143,47 @@ newtype Sim = Sim { unSim :: State MockOS Int }
 runSim :: MockOS -> Closed Sim -> (Int, MockOS)
 runSim os (Sim st) = runState st os
 
+consumeSimStep :: State MockOS Bool
+consumeSimStep = do
+  st <- get
+  let next = simSteps st + 1
+  case simMaxSteps st of
+    Just lim | next > lim -> do
+      put st { simSteps = next, simBudgetHit = True }
+      pure False
+    _ -> do
+      put st { simSteps = next }
+      pure True
+
 -- | Run a sub-computation in a POSIX-isolated child: cwd/env/umask/fds/stdin
 -- mutations stay local to the child, while virtual files, pid counter, trace
--- log, and (optionally) stdout propagate back.
+-- log, step count, and (optionally) stdout propagate back.
 forkSim :: Bool -> Sim -> State MockOS (Int, Text)
 forkSim captureOut (Sim child) = do
-  parent <- get
-  let childPid = simNextPid parent
-      childInit = parent
-        { simPid         = childPid
-        , simNextPid     = childPid + 1
-        , simStdout      = ""
-        , simChainPrefix = []
-        }
-      (code, childEnd) = runState child childInit
-      parent' = parent
-        { simNextPid     = simNextPid childEnd
-        , simFiles       = simFiles childEnd
-        , simLog         = simLog childEnd
-        , simCgroupKills = simCgroupKills childEnd
-        , simStdout      = if captureOut then simStdout parent else simStdout parent <> simStdout childEnd
-        }
-  put parent'
-  pure (code, simStdout childEnd)
+  ok <- consumeSimStep
+  if not ok
+    then pure (124, "")
+    else do
+      parent <- get
+      let childPid = simNextPid parent
+          childInit = parent
+            { simPid         = childPid
+            , simNextPid     = childPid + 1
+            , simStdout      = ""
+            , simChainPrefix = []
+            }
+          (code, childEnd) = runState child childInit
+          parent' = parent
+            { simNextPid     = simNextPid childEnd
+            , simFiles       = simFiles childEnd
+            , simLog         = simLog childEnd
+            , simCgroupKills = simCgroupKills childEnd
+            , simSteps       = simSteps childEnd
+            , simBudgetHit   = simBudgetHit parent || simBudgetHit childEnd
+            , simStdout      = if captureOut then simStdout parent else simStdout parent <> simStdout childEnd
+            }
+      put parent'
+      pure (code, simStdout childEnd)
 
 evalCondSim :: Cond Sim (Val Sim) -> State MockOS Bool
 evalCondSim (CondBlock sub) = do
@@ -351,25 +380,29 @@ instance KlineOpen Sim where
     k
 
   kFdListenTcp fd (SimVal host) port _backlog (Sim k) = Sim $ do
-    let label = "tcp://" <> host <> ":" <> T.pack (show port)
-    modify' (\s -> s { simFds = Map.insert fd label (simFds s) })
-    k
+    sec <- gets simSecState
+    case checkStepFdListenTcp fd port (Typestate sec initialFdState) of
+      Left _ -> pure 111
+      Right _ -> do
+        let label = "tcp://" <> host <> ":" <> T.pack (show port)
+        modify' (\s -> s { simFds = Map.insert fd label (simFds s) })
+        k
 
   kFdListenUnix fd (SimVal path) _backlog (Sim k) = Sim $ do
     modify' (\s -> s { simFds = Map.insert fd ("unix://" <> path) (simFds s) })
     k
 
   kNoNewPrivs (Sim k) = Sim $ do
-    modify' (\s -> s { simNoNewPrivs = True })
+    modify' (\s -> s { simNoNewPrivs = True, simSecState = stepNoNewPrivs (simSecState s) })
     k
 
   kLandlock rules (Sim k) = Sim $ do
-    nnp <- gets simNoNewPrivs
-    if not nnp
-      then pure 111
-      else do
+    sec <- gets simSecState
+    case checkStepLandlock rules sec of
+      Left _ -> pure 111
+      Right sec' -> do
         let resolved = map (fmap unSimVal) rules
-        modify' (\s -> s { simLandlock = simLandlock s ++ [resolved] })
+        modify' (\s -> s { simLandlock = simLandlock s ++ [resolved], simSecState = sec' })
         k
 
   kRlimit lims (Sim k) = Sim $ do
@@ -377,77 +410,110 @@ instance KlineOpen Sim where
     k
 
   kUidGid (SimVal u) (SimVal g) (Sim k) = Sim $ do
-    modify' (\s -> s { simUidGid = Just (u, g) })
+    modify' (\s -> s { simUidGid = Just (u, g), simSecState = stepUidGid (simSecState s) })
     k
 
   kCapDrop keep (Sim k) = Sim $ do
-    modify' (\s -> s { simKeptCaps = Just keep })
-    k
+    sec <- gets simSecState
+    case checkStepCapDrop keep sec of
+      Left _ -> pure 111
+      Right sec' -> do
+        modify' (\s -> s { simKeptCaps = Just keep, simSecState = sec' })
+        k
 
   kSeccomp spec (Sim k) = Sim $ do
-    nnp <- gets simNoNewPrivs
-    if not nnp
-      then pure 111
-      else do
-        modify' (\s -> s { simSeccomp = simSeccomp s ++ [fmap unSimVal spec] })
+    sec <- gets simSecState
+    case checkStepSeccomp spec sec of
+      Left _ -> pure 111
+      Right sec' -> do
+        modify' (\s -> s { simSeccomp = simSeccomp s ++ [fmap unSimVal spec], simSecState = sec' })
         k
 
   kUnshare nss _mapRoot (Sim k) = Sim $ do
-    modify' (\s -> s { simNamespaces = simNamespaces s ++ nss })
-    k
+    sec <- gets simSecState
+    case checkStepUnshare nss sec of
+      Left _ -> pure 111
+      Right sec' -> do
+        modify' (\s -> s { simNamespaces = simNamespaces s ++ nss, simSecState = sec' })
+        k
 
   kHostname (SimVal h) (Sim k) = Sim $ do
-    modify' (\s -> s { simHostname = h })
-    k
+    sec <- gets simSecState
+    case checkStepHostname sec of
+      Left _ -> pure 111
+      Right _ -> do
+        modify' (\s -> s { simHostname = h })
+        k
 
   kMountTmpfs (SimVal target) msz (Sim k) = Sim $ do
-    let pfx = ensureSlash target
-    modify' $ \s -> s
-      { simMounts = simMounts s ++ [SimTmpfs target msz]
-      , simFiles  = Map.filterWithKey (\p _ -> p /= target && not (T.isPrefixOf pfx p)) (simFiles s)
-      }
-    k
+    sec <- gets simSecState
+    case checkStepMountOp "ns.tmpfs" sec of
+      Left _ -> pure 111
+      Right _ -> do
+        let pfx = ensureSlash target
+        modify' $ \s -> s
+          { simMounts = simMounts s ++ [SimTmpfs target msz]
+          , simFiles  = Map.filterWithKey (\p _ -> p /= target && not (T.isPrefixOf pfx p)) (simFiles s)
+          }
+        k
 
   kMountBind (SimVal src) (SimVal dst) ro (Sim k) = Sim $ do
-    let srcPfx = ensureSlash src
-        dstPfx = ensureSlash dst
-    modify' $ \s ->
-      let mapped = Map.fromList $
-            [ (dst, content)
-            | Just content <- [Map.lookup src (simFiles s)]
-            ] ++
-            [ (dstPfx <> T.drop (T.length srcPfx) p, content)
-            | (p, content) <- Map.toList (simFiles s)
-            , T.isPrefixOf srcPfx p
-            ]
-      in s
-        { simMounts = simMounts s ++ [SimBind src dst ro]
-        , simFiles  = Map.union mapped (simFiles s)
-        }
-    k
+    sec <- gets simSecState
+    let opName = if ro then "ns.bind_ro" else "ns.bind_rw"
+    case checkStepMountOp opName sec of
+      Left _ -> pure 111
+      Right _ -> do
+        let srcPfx = ensureSlash src
+            dstPfx = ensureSlash dst
+        modify' $ \s ->
+          let mapped = Map.fromList $
+                [ (dst, content)
+                | Just content <- [Map.lookup src (simFiles s)]
+                ] ++
+                [ (dstPfx <> T.drop (T.length srcPfx) p, content)
+                | (p, content) <- Map.toList (simFiles s)
+                , T.isPrefixOf srcPfx p
+                ]
+          in s
+            { simMounts = simMounts s ++ [SimBind src dst ro]
+            , simFiles  = Map.union mapped (simFiles s)
+            }
+        k
 
   kMountSymlink (SimVal target) (SimVal linkpath) (Sim k) = Sim $ do
-    modify' (\s -> s { simMounts = simMounts s ++ [SimSymlink target linkpath] })
-    k
+    sec <- gets simSecState
+    case checkStepMountSymlink sec of
+      Left _ -> pure 111
+      Right _ -> do
+        modify' (\s -> s { simMounts = simMounts s ++ [SimSymlink target linkpath] })
+        k
 
   kPivotRoot (SimVal newRoot) (Sim k) = Sim $ do
-    let rootPfx = ensureSlash newRoot
-    modify' $ \s ->
-      let rerooted = Map.fromList
-            [ ("/" <> T.drop (T.length rootPfx) p, content)
-            | (p, content) <- Map.toList (simFiles s)
-            , T.isPrefixOf rootPfx p
-            ]
-      in s
-        { simCwd    = "/"
-        , simMounts = simMounts s ++ [SimPivotRoot newRoot]
-        , simFiles  = rerooted
-        }
-    k
+    sec <- gets simSecState
+    case checkStepMountOp "ns.pivot_root" sec of
+      Left _ -> pure 111
+      Right _ -> do
+        let rootPfx = ensureSlash newRoot
+        modify' $ \s ->
+          let rerooted = Map.fromList
+                [ ("/" <> T.drop (T.length rootPfx) p, content)
+                | (p, content) <- Map.toList (simFiles s)
+                , T.isPrefixOf rootPfx p
+                ]
+          in s
+            { simCwd    = "/"
+            , simMounts = simMounts s ++ [SimPivotRoot newRoot]
+            , simFiles  = rerooted
+            }
+        k
 
   kMountRemountRo (SimVal target) (Sim k) = Sim $ do
-    modify' (\s -> s { simMounts = simMounts s ++ [SimRemountRo target] })
-    k
+    sec <- gets simSecState
+    case checkStepMountOp "ns.remount_ro" sec of
+      Left _ -> pure 111
+      Right _ -> do
+        modify' (\s -> s { simMounts = simMounts s ++ [SimRemountRo target] })
+        k
 
   kPdeathsig sig (Sim k) = Sim $ do
     modify' (\s -> s { simPdeathsig = Just sig })
@@ -478,11 +544,19 @@ instance KlineOpen Sim where
 
   kCapture sub opts k = Sim $ do
     (code, out) <- forkSim True sub
-    if code /= 0 && not (capAllowFail opts)
-      then pure code
-      else
-        let val = if capChomp opts then chompOne out else out
-        in unSim (k (SimVal val))
+    let effCap = case capMaxBytes opts of
+          Nothing              -> Just defaultCaptureMaxBytes
+          Just n | n == maxBound -> Nothing
+                 | otherwise     -> Just n
+        outBytes = fromIntegral (BS.length (TE.encodeUtf8 out)) :: Word64
+    case effCap of
+      Just lim | outBytes > lim -> pure 100
+      _ ->
+        if code /= 0 && not (capAllowFail opts)
+          then pure code
+          else
+            let val = if capChomp opts then chompOne out else out
+            in unSim (k (SimVal val))
 
   kReadStdin chomp k = Sim $ do
     raw <- gets simStdin
@@ -621,11 +695,16 @@ instance KlineTerm Sim where
     let chosen = pickArm scrut [(map unSimVal ps, b) | (ps, b) <- arms] def
     in unSim chosen
 
-  kRepeatWhile okCodes sub = Sim go
+  kRepeatWhile mMax okCodes sub = Sim (go 1)
     where
-      go = do
+      go iters = do
         (code, _) <- forkSim False sub
-        if code `elem` okCodes then go else pure code
+        hit <- gets simBudgetHit
+        if hit
+          then pure 124
+          else if code `elem` okCodes && maybe True (iters <) mMax
+            then go (iters + 1)
+            else pure code
 
   kTimeoutTail _ms _sig sub = Sim $ do
     (code, _) <- forkSim False sub

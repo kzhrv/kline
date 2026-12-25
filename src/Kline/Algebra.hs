@@ -91,6 +91,7 @@ module Kline.Algebra
   , branchTail
   , matchTail
   , repeatWhile
+  , repeatWhileMax
   , pipeAll
   , runCmd
   ) where
@@ -184,7 +185,7 @@ class KlineOpen r => KlineTerm r where
   kOrElse      :: Closed r -> Closed r -> r
   kBranchTail  :: Cond r (Val r) -> Closed r -> Closed r -> r
   kMatchTail   :: Val r -> [([Val r], Closed r)] -> Closed r -> r
-  kRepeatWhile :: [Int] -> Closed r -> r
+  kRepeatWhile :: Maybe Int -> [Int] -> Closed r -> r
   kTimeoutTail :: Int -> Sig -> Closed r -> r
 
 -- ---------------------------------------------------------------------------
@@ -438,7 +439,12 @@ matchTail :: KlineTerm r => Val r -> [([Val r], Closed r)] -> Closed r -> Kline 
 matchTail scrut arms def = liftAbort (kMatchTail scrut arms def)
 
 repeatWhile :: KlineTerm r => [Int] -> Closed r -> Kline 'Closed r Void
-repeatWhile okCodes sub = liftAbort (kRepeatWhile okCodes sub)
+repeatWhile okCodes sub = liftAbort (kRepeatWhile Nothing okCodes sub)
+
+-- | Bounded retry/supervision loop running @sub@ at most @maxIters@ times
+-- while its exit code is in @okCodes@.
+repeatWhileMax :: KlineTerm r => Int -> [Int] -> Closed r -> Kline 'Closed r Void
+repeatWhileMax maxIters okCodes sub = liftAbort (kRepeatWhile (Just maxIters) okCodes sub)
 
 timeoutTail :: KlineTerm r => Int -> Sig -> Closed r -> Kline 'Closed r Void
 timeoutTail ms sig sub = liftAbort (kTimeoutTail ms sig sub)

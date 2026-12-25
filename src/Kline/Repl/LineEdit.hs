@@ -23,6 +23,10 @@ module Kline.Repl.LineEdit
   , ebKillToEnd
   , ebKillToStart
   , ebKillWordBack
+  , charDisplayWidth
+  , displayWidth
+  , layoutCursorPos
+  , sanitizePastedBytes
   , History (..)
   , emptyHistory
   , defaultHistoryPath
@@ -39,7 +43,7 @@ module Kline.Repl.LineEdit
 import Control.Exception (IOException, bracket_, try)
 import Control.Monad (forM_, unless, when)
 import Data.ByteString qualified as BS
-import Data.Char (isPrint, isSpace)
+import Data.Char (GeneralCategory (..), generalCategory, isPrint, isSpace, ord)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -143,6 +147,94 @@ ebKillWordBack (EditBuf b a) =
   let (_, rest1) = T.span isSpace (T.reverse b)
       (_, rest2) = T.span (not . isSpace) rest1
   in EditBuf (T.reverse rest2) a
+
+-- ---------------------------------------------------------------------------
+-- Terminal display width, multiline cursor layout & bracketed paste sanitizer
+
+-- | Approximate terminal cell width of a Unicode code point (0 for combining
+-- marks & control characters, 2 for East Asian wide/fullwidth & emoji blocks,
+-- 1 otherwise).
+charDisplayWidth :: Char -> Int
+charDisplayWidth c
+  | code < 0x20 || (code >= 0x7F && code < 0xA0) = 0
+  | cat == NonSpacingMark || cat == EnclosingMark || cat == Format = 0
+  | isWideCode code = 2
+  | otherwise = 1
+  where
+    code = ord c
+    cat  = generalCategory c
+    isWideCode n =
+      (n >= 0x1100 && n <= 0x115F)
+        || n == 0x2329
+        || n == 0x232A
+        || (n >= 0x2E80 && n <= 0x303E)
+        || (n >= 0x3041 && n <= 0x33FF)
+        || (n >= 0x3400 && n <= 0x4DBF)
+        || (n >= 0x4E00 && n <= 0x9FFF)
+        || (n >= 0xA000 && n <= 0xA4CF)
+        || (n >= 0xAC00 && n <= 0xD7A3)
+        || (n >= 0xF900 && n <= 0xFAFF)
+        || (n >= 0xFE10 && n <= 0xFE6F)
+        || (n >= 0xFF00 && n <= 0xFF60)
+        || (n >= 0xFFE0 && n <= 0xFFE6)
+        || (n >= 0x1F300 && n <= 0x1FAFF)
+        || (n >= 0x20000 && n <= 0x2FFFD)
+        || (n >= 0x30000 && n <= 0x3FFFD)
+
+-- | Sum of terminal cell widths across a 'Text' (ignoring ANSI CSI escapes).
+displayWidth :: Text -> Int
+displayWidth = go 0 . T.unpack
+  where
+    go !acc [] = acc
+    go !acc ('\x1b' : '[' : cs) = go acc (dropCsi cs)
+    go !acc (c : cs) = go (acc + charDisplayWidth c) cs
+
+    dropCsi [] = []
+    dropCsi (c : cs)
+      | ord c >= 0x40 && ord c <= 0x7E = cs
+      | otherwise                      = dropCsi cs
+
+-- | Compute @(row, col)@ offset after rendering a (possibly multiline) 'Text'
+-- inside a terminal of width @cols@.
+layoutCursorPos :: Int -> Text -> (Int, Int)
+layoutCursorPos cols0 = go 0 0 . T.unpack
+  where
+    cols = max 1 cols0
+    go !r !c [] = (r, c)
+    go !r !_ ('\n' : cs) = go (r + 1) 0 cs
+    go !r !c ('\x1b' : '[' : cs) = go r c (dropCsi cs)
+    go !r !c (ch : cs) =
+      let w  = charDisplayWidth ch
+          c' = c + w
+      in if c' >= cols
+           then go (r + c' `div` cols) (c' `mod` cols) cs
+           else go r c' cs
+
+    dropCsi [] = []
+    dropCsi (x : xs)
+      | ord x >= 0x40 && ord x <= 0x7E = xs
+      | otherwise                      = dropCsi xs
+
+-- | Sanitize raw bytes received inside a bracketed paste (@CSI 200~ .. 201~@):
+-- normalizes @CRLF@/@CR@ to @LF@, expands tabs to spaces, and drops non-print
+-- control/escape characters so pasted clipboard data cannot inject ANSI escapes.
+sanitizePastedBytes :: BS.ByteString -> Text
+sanitizePastedBytes = T.pack . go . T.unpack . TE.decodeUtf8Lenient
+  where
+    go [] = []
+    go ('\r' : '\n' : cs)   = '\n' : go cs
+    go ('\r' : cs)          = '\n' : go cs
+    go ('\n' : cs)          = '\n' : go cs
+    go ('\t' : cs)          = ' ' : ' ' : go cs
+    go ('\x1b' : '[' : cs)  = go (dropCsi cs)
+    go (c : cs)
+      | isPrint c = c : go cs
+      | otherwise = go cs
+
+    dropCsi [] = []
+    dropCsi (x : xs)
+      | ord x >= 0x40 && ord x <= 0x7E = xs
+      | otherwise                      = dropCsi xs
 
 -- ---------------------------------------------------------------------------
 -- Persistent history ($XDG_STATE_HOME/kline/history)
@@ -299,15 +391,20 @@ data Key
   | KeyCtrlG
   | KeyCtrlR
   | KeyEsc
+  | KeyPasteStart
+  | KeyPasteEnd
   | KeyUnknown
   deriving (Eq, Show)
 
 -- | Read one line interactively in raw TTY mode with history, @Ctrl-R@
 -- incremental search, kind-aware Tab completion, inline dim typestate hints,
--- and async @SIGCHLD@ + background @seccomp_unotify@ multiplexing.
+-- bracketed paste protection, and async @SIGCHLD@ + background
+-- @seccomp_unotify@ multiplexing.
 readLineRaw :: LineEditHooks -> History -> Text -> IO ReadLineOutcome
 readLineRaw hooks hist prompt =
-  bracket_ ttySetRaw ttySetCooked $ do
+  bracket_
+    (ttySetRaw >> writeRaw "\x1b[?2004h")
+    (writeRaw "\x1b[?2004l" >> ttySetCooked) $ do
     let es0 = EditorState
           { esBuf     = emptyEditBuf
           , esHistIdx = Nothing
@@ -325,6 +422,9 @@ readLineRaw hooks hist prompt =
     writeRaw :: Text -> IO ()
     writeRaw t = TIO.putStr t >> hFlush stdout
 
+    toRawLines :: Text -> Text
+    toRawLines = T.replace "\n" "\r\n"
+
     clearRendered :: RenderState -> IO ()
     clearRendered (RenderState crow _) = do
       when (crow > 0) (writeRaw ("\x1b[" <> T.pack (show crow) <> "A"))
@@ -337,7 +437,7 @@ readLineRaw hooks hist prompt =
       case esSearch es of
         Just ss -> do
           let matched = case ssMatchIdx ss of
-                Just i | i >= 0 && i < histLen -> histVec !! i
+                Just i | i >= 0 && i < histLen -> T.replace "\n" " " (histVec !! i)
                 _                              -> ""
               sPrompt = "(reverse-i-search)'" <> ssQuery ss <> "': "
               full    = sPrompt <> matched
@@ -346,13 +446,8 @@ readLineRaw hooks hist prompt =
           pure es { esRender = RenderState 0 False }
         Nothing -> do
           let txt       = ebText (esBuf es)
-              cur       = ebCursor (esBuf es)
-              pLen      = T.length prompt
-              totalLen  = pLen + T.length txt
-              cursorPos = pLen + cur
-              cursorRow = cursorPos `div` cols
-              cursorCol = cursorPos `mod` cols
-              endRow    = totalLen `div` cols
+              (cursorRow, cursorCol) = layoutCursorPos cols (prompt <> ebBefore (esBuf es))
+              (endRow, _)            = layoutCursorPos cols (prompt <> txt)
               hint      = lehHint hooks txt
               (hasHint, hintRowSeq) = case hint of
                 HintNone -> (False, "")
@@ -368,14 +463,14 @@ readLineRaw hooks hist prompt =
                 (if upRows > 0 then "\x1b[" <> T.pack (show upRows) <> "A" else "")
                   <> "\r"
                   <> (if cursorCol > 0 then "\x1b[" <> T.pack (show cursorCol) <> "C" else "")
-          writeRaw (prompt <> txt <> hintRowSeq <> moveBack)
+          writeRaw (toRawLines (prompt <> txt) <> hintRowSeq <> moveBack)
           pure es { esRender = RenderState cursorRow hasHint }
 
     -- Clear any hint line and emit clean newline before returning control to REPL.
     finishLine :: EditorState -> Text -> IO ()
     finishLine es suffix = do
       clearRendered (esRender es)
-      writeRaw (prompt <> ebText (esBuf es) <> suffix <> "\r\n")
+      writeRaw (toRawLines (prompt <> ebText (esBuf es)) <> suffix <> "\r\n")
 
     readByte :: Int -> EditorState -> IO (Either TermPollEvent (Word8, EditorState))
     readByte timeoutMs es = case esPending es of
@@ -495,9 +590,35 @@ readLineRaw hooks hist prompt =
           [56, 126]             -> KeyEnd       -- 8~
           [49, 59, 53, 67]      -> KeyWordRight -- 1;5C (Ctrl-Right)
           [49, 59, 53, 68]      -> KeyWordLeft  -- 1;5D (Ctrl-Left)
-          [49, 59, 51, 67]      -> KeyWordRight -- 1;3C (Alt-Right)
-          [49, 59, 51, 68]      -> KeyWordLeft  -- 1;3D (Alt-Left)
+          [49, 59, 51, 67]      -> KeyWordRight  -- 1;3C (Alt-Right)
+          [49, 59, 51, 68]      -> KeyWordLeft   -- 1;3D (Alt-Left)
+          [50, 48, 48, 126]     -> KeyPasteStart -- 200~ (Bracketed paste start)
+          [50, 48, 49, 126]     -> KeyPasteEnd   -- 201~ (Bracketed paste end)
           _                     -> KeyUnknown
+
+    -- Collect raw bytes until `CSI 201~` (bracketed paste end) or safety cap.
+    collectBracketedPaste :: EditorState -> IO (Text, EditorState)
+    collectBracketedPaste = go 0 []
+      where
+        maxPasteBytes :: Int
+        maxPasteBytes = 1024 * 1024
+
+        endSeqRev :: [Word8]
+        endSeqRev = [126, 49, 48, 50, 91, 27] -- reverse "\x1b[201~"
+
+        go !n acc es
+          | n >= maxPasteBytes =
+              pure (sanitizePastedBytes (BS.pack (reverse acc)), es)
+          | otherwise = do
+              r <- readByte 250 es
+              case r of
+                Left _ ->
+                  pure (sanitizePastedBytes (BS.pack (reverse acc)), es)
+                Right (b, es') ->
+                  let acc' = b : acc
+                  in if take 6 acc' == endSeqRev
+                       then pure (sanitizePastedBytes (BS.pack (reverse (drop 6 acc'))), es')
+                       else go (n + 1) acc' es'
 
     loop :: EditorState -> IO ReadLineOutcome
     loop es = do
@@ -607,6 +728,16 @@ readLineRaw hooks hist prompt =
         es' <- handleTab es
         loop es'
 
+      KeyPasteStart -> do
+        (pasted, es1) <- collectBracketedPaste es
+        if T.null pasted
+          then loop es1
+          else do
+            es2 <- redraw es1 { esBuf = ebInsertText pasted (esBuf es1) }
+            loop es2
+
+      KeyPasteEnd -> loop es
+
       KeyChar c -> redrawAndLoop (ebInsert c)
       KeyBackspace -> redrawAndLoop ebBackspace
       KeyDelete -> redrawAndLoop ebDelete
@@ -679,7 +810,7 @@ readLineRaw hooks hist prompt =
 
     printCompletionGrid :: Int -> [Text] -> IO ()
     printCompletionGrid cols items = do
-      let maxW = min 40 (foldl' (\acc x -> max acc (T.length x)) 1 items + 2)
+      let maxW = min 40 (foldl' (\acc x -> max acc (displayWidth x)) 1 items + 2)
           perRow = max 1 (cols `div` maxW)
           shown = take 60 items
           rows = chunk perRow shown
@@ -689,7 +820,7 @@ readLineRaw hooks hist prompt =
         writeRaw ("\x1b[2m... (" <> T.pack (show (length items - 60)) <> " more)\x1b[0m\r\n")
       where
         padRight w t =
-          let n = T.length t
+          let n = displayWidth t
           in if n >= w then t <> " " else t <> T.replicate (w - n) " "
         chunk _ [] = []
         chunk n xs = take n xs : chunk n (drop n xs)

@@ -1,9 +1,12 @@
 module Main (main) where
 
 import Control.Monad (when)
+import Data.ByteString.Char8 qualified as BS8
 import Data.Map.Strict qualified as Map
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, getCurrentDirectory, removeDirectoryRecursive, setCurrentDirectory)
 import System.Exit (ExitCode (..), exitWith)
 import System.FilePath ((</>))
@@ -14,7 +17,7 @@ import System.Process (readProcessWithExitCode)
 
 import System.Posix.Types (Fd (..))
 import Kline
-import Kline.Backend.Plan (renderModulePlan, renderPlan)
+import Kline.Backend.Plan (planSha256, renderModulePlan, renderPlan, sha256Hex)
 import Kline.Backend.Posix
   ( AuditEvent (..)
   , JobWaitStatus (..)
@@ -29,9 +32,18 @@ import Kline.Backend.Posix
   , waitPosixJob
   )
 import Kline.Backend.Sim (MockOS (..), SimMount (..), defaultMockOS, runSim)
+import Kline.Backend.Verify
+  ( CapDelta (..)
+  , VerifySummary (..)
+  , diffVerifySummaries
+  , hasCapWidening
+  , verify
+  , verifyReport
+  )
 import Kline.Frontend.Check
   ( CheckEnv (..)
   , CheckedModule (..)
+  , SecState (..)
   , VarKind (..)
   , checkModule
   , checkScript
@@ -74,7 +86,9 @@ import Kline.Repl.Complete
   , longestCommonPrefix
   )
 import Kline.Repl.LineEdit
-  ( decodeHistoryLine
+  ( charDisplayWidth
+  , decodeHistoryLine
+  , displayWidth
   , ebBackspace
   , ebCursor
   , ebDelete
@@ -92,6 +106,8 @@ import Kline.Repl.LineEdit
   , ebWordRight
   , emptyEditBuf
   , encodeHistoryLine
+  , layoutCursorPos
+  , sanitizePastedBytes
   , searchHistoryReverse
   )
 
@@ -2397,6 +2413,280 @@ testStepDebugger = do
   pure [rOrder, rStepComp, rEntryStep, rOpStep, rPtyStep]
 
 -- ---------------------------------------------------------------------------
+-- Constraint hardening: FD typestate, Verify backend & semantic diff,
+-- bounded capture, Sim fuel & repeat max=N, kDefer SIGTERM, LineEdit paste
+
+testConstraintHardening :: IO [TestResult]
+testConstraintHardening = do
+  p <- getProcessID
+  let tmp      = "/tmp/kline-constraints-" <> show p
+      klineBin = "dist-newstyle/build/x86_64-linux/ghc-9.10.3/kline-0.1.0.0/x/kline/build/kline/kline"
+  createDirectoryIfMissing True tmp
+
+  -- 1. Static FD-liveness & protected-FD typestate in Check.hs
+  let checkFail label src needle =
+        case parseScript "<fd-bad>" src >>= checkScript of
+          Left d | needle `T.isInfixOf` formatDiag d -> Pass label
+          Left d  -> Fail label ("wrong diag: " <> T.unpack (formatDiag d))
+          Right _ -> Fail label "expected typestate rejection, got Right"
+      checkOk label src =
+        case parseScript "<fd-ok>" src >>= checkScript of
+          Right _ -> Pass label
+          Left d  -> Fail label ("unexpected error: " <> T.unpack (formatDiag d))
+
+      rFdTests =
+        [ checkFail "FD typestate: rejects fd.close on locked fd 9"
+            "fd.open 9 rw /tmp/a.lock\nfd.lock 9 exclusive\nfd.close 9\nexit 0\n"
+            "would release locked fd 9"
+        , checkFail "FD typestate: rejects fd.close 3.. over locked fd 9 (maur lock protection)"
+            "fd.open 9 rw /tmp/a.lock\nfd.lock 9 exclusive\nfd.close 3..\nexit 0\n"
+            "would close protected locked fd 9"
+        , checkFail "FD typestate: rejects fd.close 3.. over sealed memfd 8 (Tangled JWT protection)"
+            "fd.heredoc 8 \"secret\"\nfd.close 3..\nexit 0\n"
+            "would close protected sealed memfd fd 8"
+        , checkFail "FD typestate: rejects fd.close 3.. over pre-bound listening socket 3"
+            "fd.listen_tcp 3 \"127.0.0.1:0\"\nfd.close 3..\nexit 0\n"
+            "would close protected listening socket fd 3"
+        , checkFail "FD typestate: rejects overwriting protected sealed memfd fd 8"
+            "fd.heredoc 8 \"secret\"\nfd.open 8 read /dev/null\nexit 0\n"
+            "would overwrite protected sealed memfd fd 8"
+        , checkFail "FD typestate: rejects fd.lock on closed fd"
+            "fd.close 4\nfd.lock 4 exclusive\nexit 0\n"
+            "references closed fd 4"
+        , checkFail "FD typestate: rejects fd.copy from closed fd"
+            "fd.close 4..\nfd.copy 0 <- 4\nexit 0\n"
+            "references closed fd 4"
+        , checkFail "FD typestate: conservative splice join preserves locked fd protection"
+            "splice \"a\" == \"a\" { fd.open 9 rw /tmp/x; fd.lock 9 exclusive }\nfd.close 9\nexit 0\n"
+            "would release locked fd 9"
+        , checkOk "FD typestate: allows fd.close 10.. after fd.lock 9 and fd.heredoc 8"
+            "fd.open 9 rw /tmp/a.lock\nfd.lock 9 exclusive\nfd.heredoc 8 \"tok\"\nfd.close 10..\nexit 0\n"
+        , checkOk "FD typestate: allows reusing stdio fd 0 with fd.heredoc and closing fd 9 in forked child"
+            "fd.open 9 rw /tmp/a.lock\nfd.lock 9 exclusive\nfd.heredoc 0 \"a\"\nfd.heredoc 0 \"b\"\nguard { fd.close 9; exit 0 }\nexit 0\n"
+        ]
+
+  -- 2. Tagless-final Kline.Backend.Verify on direct Haskell eDSL programs + semantic diffing
+  let badEdslLandlock :: KlineTerm r => Closed r
+      badEdslLandlock = closed $ do
+        landlock [LLPath LLRead (lit "/etc")]
+        exit 0
+      badEdslMountAfterSeccomp :: KlineTerm r => Closed r
+      badEdslMountAfterSeccomp = closed $ do
+        unshare [NsUser, NsMount] False
+        noNewPrivs
+        seccomp (SeccompByProfile SeccompHardened)
+        mountBindRo (lit "/usr") (lit "/mnt/usr")
+        exit 0
+      badEdslLockedFd :: KlineTerm r => Closed r
+      badEdslLockedFd = closed $ do
+        fdOpen (Fd 9) OpenRW defaultOpenOpts (lit "/tmp/pkg.lock")
+        fdLock (Fd 9) LockExclusive False
+        fdCloseFrom (Fd 3)
+        exit 0
+      tightBox :: KlineTerm r => Closed r
+      tightBox = closed $ do
+        fdOpen (Fd 9) OpenRW defaultOpenOpts (lit "/tmp/pkg.lock")
+        fdLock (Fd 9) LockExclusive False
+        fdHeredoc (Fd 8) (lit "jwt")
+        fdCloseFrom (Fd 10)
+        unshare [NsUser, NsNet, NsMount, NsUts] False
+        mountTmpfs (lit "/mnt") (Just (64 * 1024 * 1024))
+        mountBindRo (lit "/usr") (lit "/mnt/usr")
+        pivotRoot (lit "/mnt")
+        mountRemountRo (lit "/")
+        capDrop []
+        noNewPrivs
+        landlock [LLPath LLReadExec (lit "/usr"), LLNetNone, LLScope LLScopeSignals]
+        seccomp (SeccompByProfile SeccompHardened)
+        exec (lit "make") [arg (lit "-j4")]
+      relaxedBox :: KlineTerm r => Closed r
+      relaxedBox = closed $ do
+        fdOpen (Fd 9) OpenRW defaultOpenOpts (lit "/tmp/pkg.lock")
+        fdLock (Fd 9) LockExclusive False
+        unshare [NsUser, NsMount, NsUts] True
+        mountTmpfs (lit "/mnt") (Just (64 * 1024 * 1024))
+        mountBindRw (lit "/usr") (lit "/mnt/usr")
+        mountBindRo (lit "/opt/sdk") (lit "/mnt/opt/sdk")
+        pivotRoot (lit "/mnt")
+        capDrop [CapNetBindService]
+        noNewPrivs
+        landlock [LLPath LLReadWriteExec (lit "/usr"), LLScope LLScopeSignals]
+        seccomp (SeccompByProfile SeccompHardened)
+        repeatWhile [1] (closed (exec (lit "curl") [arg (lit "https://example.com")]))
+
+  rVerifyBad <- assertEq "Verify backend catches SecState + FdState violations directly on Haskell eDSL"
+    (True, True, True)
+    ( either (any ("no_new_privs" `T.isInfixOf`)) (const False) (verify badEdslLandlock)
+    , either (any ("profile=hardened" `T.isInfixOf`)) (const False) (verify badEdslMountAfterSeccomp)
+    , either (any ("protected locked fd 9" `T.isInfixOf`)) (const False) (verify badEdslLockedFd)
+    )
+
+  rVerifySummaryAndDiff <- case (verifyReport tightBox, verifyReport relaxedBox) of
+    (Right sTight, Right sRelax) ->
+      let deltas  = diffVerifySummaries sTight sRelax
+          revDelt = diffVerifySummaries sRelax sTight
+          descs   = map cdDesc deltas
+      in assertEq "VerifySummary extraction & semantic diffVerifySummaries detect widenings vs narrowings"
+           ( True, False, True, Set.singleton (Fd 9), Set.singleton (Fd 8), Set.singleton "make", False
+           , True, False
+           , True, True, True, True, True, True
+           )
+           ( vsPivotRoot sTight
+           , vsMapRoot sTight
+           , secNetDenied (vsPeakSec sTight)
+           , vsLockedFds sTight
+           , vsSealedFds sTight
+           , vsExecProgs sTight
+           , vsHasUnboundedRepeat sTight
+           , hasCapWidening deltas
+           , hasCapWidening revDelt
+           , any ("net:none" `T.isInfixOf`) descs
+           , any ("map_root=true" `T.isInfixOf`) descs
+           , any ("bind:/usr (ro -> rw)" `T.isInfixOf`) descs
+           , any ("bind_ro:/opt/sdk" `T.isInfixOf`) descs
+           , any ("unbounded repeat" `T.isInfixOf`) descs
+           , any ("cap:NET_BIND_SERVICE" `T.isInfixOf`) descs
+           )
+    other -> pure (Fail "VerifySummary & diff" (show other))
+
+  -- 3. Sim SecState parity + Sim step fuel + repeat max=N (Sim + Plan + Posix)
+  let (rcBadSimMount, _) = runSim defaultMockOS badEdslMountAfterSeccomp
+      (rcBadSimLl, _)    = runSim defaultMockOS badEdslLandlock
+      infLoop :: KlineTerm r => Closed r
+      infLoop = closed (repeatWhile [0] (closed (exit 0)))
+      (rcFuel, osFuel) = runSim defaultMockOS { simMaxSteps = Just 5 } infLoop
+      boundedLoopSrc = "repeat ok=[0] max=3 { echo tick }\n"
+  rSimBounds <- case parseScript "<rep>" boundedLoopSrc >>= checkScript of
+    Left d -> pure (Fail "repeat max=3 parse" (T.unpack (formatDiag d)))
+    Right checked ->
+      let planTxt    = renderPlan (lowerScript checked)
+          rtOk       = either (const False) (const True) (parseScript "<rt>" planTxt >>= checkScript)
+          (rc3, os3) = runSim defaultMockOS (lowerScript checked)
+          vBound     = either (const False) (not . vsHasUnboundedRepeat) (verifyReport (lowerScript checked))
+      in assertEq "Sim enforces SecState parity, step fuel (124), and bounded repeat max=3 round-trip"
+           (111, 111, 124, True, 0, "tick\ntick\ntick\n", True, True, True)
+           (rcBadSimMount, rcBadSimLl, rcFuel, simBudgetHit osFuel, rc3, simStdout os3, rtOk, "max=3" `T.isInfixOf` planTxt, vBound)
+
+  -- 4. Bounded capture max_bytes= (Sim + Plan + live Linux Posix killing infinite producer)
+  let capSimSrc = "let { A = capture max_bytes=4 { printf \"12345\" } }\necho $A\n"
+      capSimOk  = "let { A = capture max_bytes=5 { printf \"12345\" } }\necho $A\n"
+  rCapSim <- case (parseScript "<c1>" capSimSrc >>= checkScript, parseScript "<c2>" capSimOk >>= checkScript) of
+    (Right cOver, Right cOk) ->
+      let (rcOver, _) = runSim defaultMockOS (lowerScript cOver)
+          (rcOk, osOk) = runSim defaultMockOS (lowerScript cOk)
+          planOver = renderPlan (lowerScript cOver)
+          rtOk = either (const False) (const True) (parseScript "<crt>" planOver >>= checkScript)
+      in assertEq "Sim + Plan enforce capture max_bytes= overflow (100) and round-trip"
+           (100, 0, "12345\n", True, True)
+           (rcOver, rcOk, simStdout osOk, "max_bytes=4" `T.isInfixOf` planOver, rtOk)
+    other -> pure (Fail "capture max_bytes sim" (show other))
+
+  let capPosixSrc = "let { X = capture max_bytes=256 { /bin/sh -c 'while true; do printf AAAAAAAAAAAAAAAA; done' } }\necho $X\n"
+  rCapPosix <- case parseScript "<cpx>" capPosixSrc >>= checkScript of
+    Left d -> pure (Fail "capture max_bytes posix parse" (T.unpack (formatDiag d)))
+    Right c -> do
+      rc <- runPosix [] (lowerScript c)
+      assertEq "live Linux Posix bounded capture aborts infinite producer with exit 100 without OOM" 100 rc
+
+  -- 5. Live Linux kDefer SIGTERM bracketing: cleanup runs even when parent receives SIGTERM!
+  let deferFlag = tmp </> "sigterm-cleaned.txt"
+      deferScript = "defer { /bin/sh -c 'printf cleaned > \"" <> deferFlag <> "\"' }\nsleep 30\n"
+      sigDriver = unlines
+        [ "import os, signal, subprocess, time"
+        , "p = subprocess.Popen([" <> show klineBin <> ", '-c', " <> show deferScript <> "])"
+        , "time.sleep(0.2)"
+        , "p.send_signal(signal.SIGTERM)"
+        , "rc = p.wait(timeout=5)"
+        , "print(f'RC={rc}')"
+        ]
+  (ecSig, outSig, errSig) <- readProcessWithExitCode "/usr/bin/python3" ["-c", sigDriver] ""
+  flagExists <- doesFileExist deferFlag
+  flagTxt <- if flagExists then T.pack <$> readFile deferFlag else pure ""
+  rDeferSig <- assertTrue "live Linux kDefer runs cleanup and exits 143 when parent receives SIGTERM"
+    (ecSig == ExitSuccess && "RC=143" `T.isInfixOf` T.pack outSig && flagExists && flagTxt == "cleaned")
+    ("ec=" <> show ecSig <> " out=" <> outSig <> " err=" <> errSig <> " flag=" <> show flagTxt)
+
+  -- 6. CLI `kline check --bounded` & `kline plan --hash`
+  let unboundedFile = tmp </> "unbounded.kl"
+      boundedFile   = tmp </> "bounded.kl"
+  writeFile unboundedFile "repeat ok=[0] { exit 0 }\n"
+  writeFile boundedFile   "env.set FOO bar\nrepeat ok=[0] max=2 { exit 0 }\n"
+  (ecB1, _, errB1) <- readProcessWithExitCode klineBin ["check", "--bounded", unboundedFile] ""
+  (ecB2, outB2, _) <- readProcessWithExitCode klineBin ["check", "--bounded", boundedFile] ""
+  (ecPl, outPl, _) <- readProcessWithExitCode klineBin ["plan", boundedFile] ""
+  (ecHs, outHs, _) <- readProcessWithExitCode klineBin ["plan", "--hash", boundedFile] ""
+  let hashTxt = T.strip (T.pack outHs)
+      wantSha = sha256Hex (TE.encodeUtf8 (T.pack outPl))
+      wantPl  = case parseScript boundedFile (T.pack "env.set FOO bar\nrepeat ok=[0] max=2 { exit 0 }\n") >>= checkScript of
+        Right c -> planSha256 (lowerScript c)
+        Left _  -> ""
+  rCliBoundsHash <- assertEq "CLI `kline check --bounded` and `kline plan --hash` match FIPS 180-4 SHA-256"
+    (True, ExitSuccess, True, ExitSuccess, ExitSuccess, 64, wantSha, wantPl)
+    ( ecB1 /= ExitSuccess && "unbounded 'repeat'" `T.isInfixOf` T.pack errB1
+    , ecB2
+    , "ok (bounded)" `T.isInfixOf` T.pack outB2
+    , ecPl
+    , ecHs
+    , T.length hashTxt
+    , hashTxt
+    , hashTxt
+    )
+
+  -- 7. LineEdit Unicode displayWidth, multiline layoutCursorPos, sanitizePastedBytes & real PTY bracketed paste
+  rLineEditPure <- assertEq "LineEdit displayWidth, layoutCursorPos, and sanitizePastedBytes handle wide chars, CSI, CRLF & escapes"
+    ( 1, 2, 0, 7, (1, 2), "env.set A 1\necho  ok" )
+    ( charDisplayWidth 'a'
+    , charDisplayWidth '\x4e2d'
+    , charDisplayWidth '\x0301'
+    , displayWidth "\x1b[32mab\x1b[0m\x4e2d\x0301\&cde"
+    , layoutCursorPos 10 "ab\ncd"
+    , sanitizePastedBytes (BS8.pack "env.set A 1\r\necho\t\x1b[31mok")
+    )
+
+  let pasteDriver = unlines
+        [ "import os, pty, select, subprocess, time"
+        , "master, slave = pty.openpty()"
+        , "env = dict(os.environ, XDG_STATE_HOME=" <> show tmp <> ")"
+        , "p = subprocess.Popen([" <> show klineBin <> ", 'repl'], stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True, start_new_session=True)"
+        , "os.close(slave)"
+        , "def drain(wait=0.25):"
+        , "  out = b''"
+        , "  end = time.time() + wait"
+        , "  while time.time() < end:"
+        , "    r, _, _ = select.select([master], [], [], 0.05)"
+        , "    if r:"
+        , "      try:"
+        , "        chunk = os.read(master, 4096)"
+        , "        if not chunk: break"
+        , "        out += chunk"
+        , "      except OSError: break"
+        , "  return out"
+        , "buf = drain(0.35)"
+        , "# Paste two commands inside CSI 200~ .. 201~ without pressing Enter: must NOT execute yet!"
+        , "os.write(master, b'\\x1b[200~run echo PASTE_ONE\\nrun echo PASTE_TWO\\x1b[201~')"
+        , "mid = drain(0.35)"
+        , "assert b'PASTE_ONE\\r\\n' not in mid or mid.count(b'PASTE_ONE') == 1, f'pasted command executed prematurely: {mid!r}'"
+        , "# Now press Enter explicitly -> executes both statements!"
+        , "os.write(master, b'\\r')"
+        , "after = drain(0.45)"
+        , "os.write(master, b':quit\\r')"
+        , "after += drain(0.35)"
+        , "rc = p.wait(timeout=5)"
+        , "os.close(master)"
+        , "txt = (mid + after).decode('utf-8', 'replace')"
+        , "assert rc == 0, f'rc={rc} txt={txt!r}'"
+        , "assert after.count(b'PASTE_ONE') >= 2 and after.count(b'PASTE_TWO') >= 2, f'expected both pasted commands to execute after Enter: {after!r}'"
+        , "print('PTY_PASTE_OK')"
+        ]
+  (ecPaste, outPaste, errPaste) <- readProcessWithExitCode "/usr/bin/python3" ["-c", pasteDriver] ""
+  rPtyPaste <- assertTrue "Real Linux PTY bracketed paste buffers multiline snippet without auto-executing until Enter"
+    (ecPaste == ExitSuccess && "PTY_PASTE_OK" `T.isInfixOf` T.pack outPaste)
+    ("ec=" <> show ecPaste <> " out=" <> outPaste <> " err=" <> errPaste)
+
+  removeDirectoryRecursive tmp
+  pure (rFdTests ++ [rVerifyBad, rVerifySummaryAndDiff, rSimBounds, rCapSim, rCapPosix, rDeferSig, rCliBoundsHash, rLineEditPure, rPtyPaste])
+
+-- ---------------------------------------------------------------------------
 -- Main
 
 main :: IO ()
@@ -2422,6 +2712,7 @@ main = do
     , testPipeSugarAndRepl
     , testPhase2Repl
     , testStepDebugger
+    , testConstraintHardening
     ]
   let failures = [ (n, m) | Fail n m <- results ]
       passed   = length [ () | Pass _ <- results ]
