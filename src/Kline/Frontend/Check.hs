@@ -11,6 +11,8 @@
 --   right kind, and all @def@ thunks are verified non-recursive.
 module Kline.Frontend.Check
   ( VarKind (..)
+  , DefParam (..)
+  , DefBinding (..)
   , PrivState (..)
   , SecState (..)
   , FdTag (..)
@@ -32,6 +34,7 @@ module Kline.Frontend.Check
   , initialSecState
   , initialFdState
   , initialTypestate
+  , registerDef
   , secStateAfterOpens
   , fdStateAfterOpens
   , checkScript
@@ -59,7 +62,16 @@ import Kline.Frontend.Span (Diag (..), Located (..), Span)
 import Kline.Types
 import Kline.Typestate
 
-data VarKind = KindScalar | KindList
+-- | Statically captured lexical @def@ thunk with optional typed @$x@ / @\@xs@
+-- formal parameters.
+data DefBinding = DefBinding
+  { dbParams :: ![DefParam]
+  , dbBody   :: ![Located Stmt]
+  , dbVars   :: !(Map Text VarKind)
+  , dbRename :: !(Map Text Text)
+  , dbDefs   :: !(Map Text DefBinding)
+  , dbMeta   :: !Meta
+  }
   deriving (Eq, Show)
 
 -- | Advance the monotonic Linux security typestate across a single checked
@@ -139,6 +151,9 @@ data CheckedCond
   = CCondBlock !CheckedClosed
   | CCondEq !CheckedVal !CheckedVal
   | CCondNeq !CheckedVal !CheckedVal
+  | CCondExists !CheckedVal
+  | CCondIsFile !CheckedVal
+  | CCondIsDir !CheckedVal
   | CCondNot !CheckedCond
   deriving (Eq, Show)
 
@@ -161,6 +176,8 @@ data CheckedListRhs
 data CheckedOpen
   = OCd !CheckedVal
   | OUmask !FileMode
+  | OFsMkdir !CheckedVal !FileMode
+  | OFsWrite !CheckedVal !CheckedVal !FileMode !Bool
   | OEnvSet !Text !CheckedVal
   | OEnvUnset !Text
   | OEnvClear ![Text]
@@ -242,7 +259,10 @@ data CheckedModule = CheckedModule
 
 data CheckEnv = CheckEnv
   { ceVars       :: !(Map Text VarKind)
-  , ceDefs       :: !(Map Text [Located Stmt])
+  , ceRename     :: !(Map Text Text)
+  , ceFresh      :: !Int
+  , ceInDef      :: !Bool
+  , ceDefs       :: !(Map Text DefBinding)
   , ceActiveDefs :: !(Set Text)
   , ceMeta       :: !Meta
   , ceSec        :: !SecState
@@ -252,12 +272,36 @@ data CheckEnv = CheckEnv
 initialEnv :: CheckEnv
 initialEnv = CheckEnv
   { ceVars       = Map.singleton "args" KindList
+  , ceRename     = Map.empty
+  , ceFresh      = 1
+  , ceInDef      = False
   , ceDefs       = Map.empty
   , ceActiveDefs = Set.empty
   , ceMeta       = Map.empty
   , ceSec        = initialSecState
   , ceFd         = initialFdState
   }
+
+-- | Validate formal parameter uniqueness and capture lexical scope for a @def@.
+registerDef :: Text -> [DefParam] -> [Located Stmt] -> CheckEnv -> Either Diag CheckEnv
+registerDef name params body env = do
+  checkUniqueParams Set.empty params
+  let db = DefBinding
+        { dbParams = params
+        , dbBody   = body
+        , dbVars   = ceVars env
+        , dbRename = ceRename env
+        , dbDefs   = ceDefs env
+        , dbMeta   = ceMeta env
+        }
+  Right env { ceDefs = Map.insert name db (ceDefs env) }
+  where
+    checkUniqueParams _ [] = Right ()
+    checkUniqueParams seen (DefParam psp pk pn : ps)
+      | Set.member pn seen =
+          let sig = case pk of KindScalar -> "$"; KindList -> "@"
+          in Left (Diag psp ("duplicate parameter '" <> sig <> pn <> "' in def '" <> name <> "'"))
+      | otherwise = checkUniqueParams (Set.insert pn seen) ps
 
 childCheckEnv :: CheckEnv -> CheckEnv
 childCheckEnv env = env { ceFd = fdForChild (ceFd env) }
@@ -277,17 +321,22 @@ checkScript sc = do
 -- @entry <name> { ... }@ blocks.
 checkModule :: Script -> Either Diag CheckedModule
 checkModule (Script stmts) = do
-  (metaMap, defs, entries, topStmts) <- partitionTop stmts
-  let env0 = initialEnv { ceMeta = metaMap, ceDefs = defs }
+  (metaMap, rawDefs, entries, topStmts) <- partitionTop stmts
+  let envMeta = initialEnv { ceMeta = metaMap }
   case (entries, topStmts) of
-    ([], []) ->
+    ([], []) -> do
+      _ <- foldM (\e (nm, ps, bd) -> registerDef nm ps bd e) envMeta rawDefs
       Right (CheckedModule metaMap Map.empty [] (Just (CheckedClosed [] (TExit 0))))
     ([], Located sp _ : _) -> do
-      c <- checkClosed sp env0 topStmts
+      -- In a flat script (no `entry` blocks), keep `StmtDef` in-place so
+      -- `def` lexically captures preceding top-level `let` bindings.
+      let flatStmts = [ls | ls@(Located _ s) <- stmts, case s of StmtMeta _ -> False; _ -> True]
+      c <- checkClosed sp envMeta flatStmts
       Right (CheckedModule metaMap Map.empty [] (Just c))
     (_, Located sp _ : _) ->
       Left (Diag sp "cannot mix top-level executable statements with 'entry' blocks (place top-level code inside 'entry default { ... }')")
     (_, []) -> do
+      env0 <- foldM (\e (nm, ps, bd) -> registerDef nm ps bd e) envMeta rawDefs
       checkedEntries <- foldM (checkOneEntry env0) Map.empty entries
       let entryOrder = map (locVal . fst) entries
           mDef       = Map.lookup "default" checkedEntries
@@ -300,21 +349,21 @@ checkModule (Script stmts) = do
           c <- checkClosed sp env body
           Right (Map.insert name c acc)
 
-    partitionTop = go Map.empty Map.empty [] []
+    partitionTop = go Map.empty [] [] []
       where
-        go m d es ts [] = Right (m, d, reverse es, reverse ts)
-        go m d es ts (Located sp s : rest) = case s of
+        go m ds es ts [] = Right (m, reverse ds, reverse es, reverse ts)
+        go m ds es ts (Located sp s : rest) = case s of
           StmtMeta fields ->
             let m' = Map.union (fmap locVal fields) m
-            in go m' d es ts rest
-          StmtDef (Located _ name) body ->
-            go m (Map.insert name body d) es ts rest
+            in go m' ds es ts rest
+          StmtDef (Located _ name) params body ->
+            go m ((name, params, body) : ds) es ts rest
           StmtEntry name body ->
-            go m d ((name, body) : es) ts rest
+            go m ds ((name, body) : es) ts rest
           StmtInclude _ ->
             Left (Diag sp "'include' must be expanded with loadScriptFile before checking")
           _ ->
-            go m d es (Located sp s : ts) rest
+            go m ds es (Located sp s : ts) rest
 
 -- | Select an entrypoint from a 'CheckedModule' (defaulting to top-level code,
 -- @entry default@, or the sole entry when unambiguous).
@@ -366,23 +415,26 @@ checkClosed blockSp env0 stmts0 = go env0 stmts0 []
     go _ [] [] = Left (Diag blockSp "empty command block")
     go _ [] acc = Right (CheckedClosed (reverse acc) (TExit 0))
     go env (Located sp stmt : rest) acc = case stmt of
-      StmtDef (Located _ name) body ->
-        go env { ceDefs = Map.insert name body (ceDefs env) } rest acc
+      StmtDef (Located _ name) params body -> do
+        env' <- registerDef name params body env
+        go env' rest acc
 
-      -- Expand zero-arg calls to a `def` thunk with cycle checking
-      StmtBare (Located wsp (ValLit name)) []
-        | Just body <- Map.lookup name (ceDefs env) ->
-            if Set.member name (ceActiveDefs env)
-              then Left (Diag wsp ("recursive def cycle involving '" <> name <> "'"))
-              else do
-                let env' = env { ceActiveDefs = Set.insert name (ceActiveDefs env) }
-                case rest of
-                  [] -> do
-                    CheckedClosed subOpens subTerm <- checkClosed wsp env' body
-                    Right (CheckedClosed (reverse acc ++ subOpens) subTerm)
-                  _ -> do
-                    (subOpens, envAfter) <- checkOpenSeq env' body
-                    go envAfter { ceActiveDefs = ceActiveDefs env } rest (reverse subOpens ++ acc)
+      -- Expand lexically-scoped calls to a `def` thunk with arity/kind & cycle checking
+      StmtBare (Located wsp (ValLit name)) args
+        | Just defB <- Map.lookup name (ceDefs env) -> do
+            (paramOps, bodyEnv) <- prepareDefCall wsp name defB args env
+            case rest of
+              [] -> do
+                CheckedClosed subOpens subTerm <- checkClosed wsp bodyEnv (dbBody defB)
+                Right (CheckedClosed (reverse acc ++ paramOps ++ subOpens) subTerm)
+              _ -> do
+                (subOpens, envAfter) <- checkOpenSeq bodyEnv (dbBody defB)
+                let envNext = env
+                      { ceSec   = ceSec envAfter
+                      , ceFd    = ceFd envAfter
+                      , ceFresh = ceFresh envAfter
+                      }
+                go envNext rest (reverse (paramOps ++ subOpens) ++ acc)
 
       -- Terminal statements (must be final!)
       StmtExec prog args -> do
@@ -461,15 +513,15 @@ checkClosed blockSp env0 stmts0 = go env0 stmts0 []
       StmtForList (Located _ var) lst mjobs body | null rest -> do
         cl <- checkList env lst
         checkJobs sp mjobs
-        let env' = bindScalar var (childCheckEnv env)
+        let (uVar, env') = allocVar var KindScalar (childCheckEnv env)
         cb <- checkClosed sp env' body
-        Right (CheckedClosed (reverse acc) (TForList mjobs var cl cb))
+        Right (CheckedClosed (reverse acc) (TForList mjobs uVar cl cb))
 
       StmtForStdin (Located _ var) delim body | null rest -> do
         cd <- checkVal env delim
-        let env' = bindScalar var (childCheckEnv env)
+        let (uVar, env') = allocVar var KindScalar (childCheckEnv env)
         cb <- checkClosed sp env' body
-        Right (CheckedClosed (reverse acc) (TForStdin var cd cb))
+        Right (CheckedClosed (reverse acc) (TForStdin uVar cd cb))
 
       StmtTimeout ms sig body | null rest -> do
         cb <- checkClosed sp (childCheckEnv env) body
@@ -498,26 +550,98 @@ checkOpenSeq :: CheckEnv -> [Located Stmt] -> Either Diag ([CheckedOpen], CheckE
 checkOpenSeq env0 = foldM step ([], env0)
   where
     step (acc, env) (Located sp stmt) = case stmt of
-      StmtDef (Located _ name) body ->
-        Right (acc, env { ceDefs = Map.insert name body (ceDefs env) })
+      StmtDef (Located _ name) params body -> do
+        env' <- registerDef name params body env
+        Right (acc, env')
 
-      StmtBare (Located wsp (ValLit name)) []
-        | Just body <- Map.lookup name (ceDefs env) ->
-            if Set.member name (ceActiveDefs env)
-              then Left (Diag wsp ("recursive def cycle involving '" <> name <> "'"))
-              else do
-                let env' = env { ceActiveDefs = Set.insert name (ceActiveDefs env) }
-                (subOpens, envAfter) <- checkOpenSeq env' body
-                Right (acc ++ subOpens, envAfter { ceActiveDefs = ceActiveDefs env })
+      StmtBare (Located wsp (ValLit name)) args
+        | Just defB <- Map.lookup name (ceDefs env) -> do
+            (paramOps, bodyEnv) <- prepareDefCall wsp name defB args env
+            (subOpens, envAfter) <- checkOpenSeq bodyEnv (dbBody defB)
+            let envNext = env
+                  { ceSec   = ceSec envAfter
+                  , ceFd    = ceFd envAfter
+                  , ceFresh = ceFresh envAfter
+                  }
+            Right (acc ++ paramOps ++ subOpens, envNext)
 
       _ -> do
         (opens, env') <- checkOneOpen sp env stmt
         Right (acc ++ opens, env')
 
+prepareDefCall
+  :: Span
+  -> Text
+  -> DefBinding
+  -> [ArgExpr]
+  -> CheckEnv
+  -> Either Diag ([CheckedOpen], CheckEnv)
+prepareDefCall wsp name defB args env
+  | Set.member name (ceActiveDefs env) =
+      Left (Diag wsp ("recursive def cycle involving '" <> name <> "'"))
+  | length args /= length (dbParams defB) =
+      Left (Diag wsp
+        ("def '" <> name <> "' expects " <> T.pack (show (length (dbParams defB)))
+          <> " argument(s), got " <> T.pack (show (length args))))
+  | otherwise = do
+      checkedPairs <- zipWithM checkParamArg (dbParams defB) args
+      let (ops, vars', ren', fresh') =
+            foldl bindParam ([], dbVars defB, dbRename defB, ceFresh env) checkedPairs
+          bodyEnv = CheckEnv
+            { ceVars       = vars'
+            , ceRename     = ren'
+            , ceFresh      = fresh'
+            , ceInDef      = True
+            , ceDefs       = Map.union (dbDefs defB) (ceDefs env)
+            , ceActiveDefs = Set.insert name (ceActiveDefs env)
+            , ceMeta       = dbMeta defB
+            , ceSec        = ceSec env
+            , ceFd         = ceFd env
+            }
+      Right (reverse ops, bodyEnv)
+  where
+    zipWithM _ [] []             = Right []
+    zipWithM f (x : xs) (y : ys) = (:) <$> f x y <*> zipWithM f xs ys
+    zipWithM _ _ _               = Right []
+
+    checkParamArg (DefParam _ KindScalar pn) = \case
+      ArgExprVal lv -> do
+        cv <- checkVal env lv
+        Right (pn, Left cv)
+      ArgExprSplice (Located asp _) ->
+        Left (Diag asp ("argument for scalar parameter '$" <> pn <> "' in def '" <> name <> "' must be a scalar value, not a list"))
+    checkParamArg (DefParam _ KindList pn) = \case
+      ArgExprSplice ll -> do
+        cl <- checkList env ll
+        Right (pn, Right cl)
+      ArgExprVal (Located asp _) ->
+        Left (Diag asp ("argument for list parameter '@" <> pn <> "' in def '" <> name <> "' must be a list ('[...]' or '@list')"))
+
+    bindParam (opsAcc, vs, rn, n) (pn, eVal) =
+      let unique = pn <> "__" <> T.pack (show n)
+      in case eVal of
+           Left cv ->
+             ( OLetScalar unique (CRhsVal cv) : opsAcc
+             , Map.insert pn KindScalar vs
+             , Map.insert pn unique rn
+             , n + 1
+             )
+           Right cl ->
+             ( OLetList unique (CRhsList cl) : opsAcc
+             , Map.insert pn KindList vs
+             , Map.insert pn unique rn
+             , n + 1
+             )
+
 checkOneOpen :: Span -> CheckEnv -> Stmt -> Either Diag ([CheckedOpen], CheckEnv)
 checkOneOpen sp env = \case
   StmtCd v         -> (\c -> ([OCd c], env)) <$> checkVal env v
   StmtUmask m      -> Right ([OUmask m], env)
+  StmtFsMkdir p m  -> (\c -> ([OFsMkdir c m], env)) <$> checkVal env p
+  StmtFsWrite p v m a -> do
+    cp <- checkVal env p
+    cv <- checkVal env v
+    Right ([OFsWrite cp cv m a], env)
   StmtEnvSet k v   -> (\c -> ([OEnvSet k c], env)) <$> checkVal env v
   StmtEnvUnset k   -> Right ([OEnvUnset k], env)
   StmtEnvClear ks  -> Right ([OEnvClear ks], env)
@@ -721,22 +845,26 @@ checkOneOpen sp env = \case
   StmtForList (Located _ var) lst mjobs body -> do
     cl <- checkList env lst
     checkJobs sp mjobs
-    cb <- checkClosed sp (bindScalar var (childCheckEnv env)) body
-    Right ([OGuard False (CheckedClosed [] (TForList mjobs var cl cb))], env)
+    let (uVar, env') = allocVar var KindScalar (childCheckEnv env)
+    cb <- checkClosed sp env' body
+    Right ([OGuard False (CheckedClosed [] (TForList mjobs uVar cl cb))], env)
 
   StmtForStdin (Located _ var) delim body -> do
     cd <- checkVal env delim
-    cb <- checkClosed sp (bindScalar var (childCheckEnv env)) body
-    Right ([OGuard False (CheckedClosed [] (TForStdin var cd cb))], env)
+    let (uVar, env') = allocVar var KindScalar (childCheckEnv env)
+    cb <- checkClosed sp env' body
+    Right ([OGuard False (CheckedClosed [] (TForStdin uVar cd cb))], env)
 
   StmtEach (Located _ var) lst mjobs -> do
     cl <- checkList env lst
     checkJobs sp mjobs
-    Right ([OEach mjobs var cl], bindScalar var (childCheckEnv env))
+    let (uVar, env') = allocVar var KindScalar (childCheckEnv env)
+    Right ([OEach mjobs uVar cl], env')
 
   StmtEachLine (Located _ var) delim -> do
     cd <- checkVal env delim
-    Right ([OEachLine var cd], bindScalar var (childCheckEnv env))
+    let (uVar, env') = allocVar var KindScalar (childCheckEnv env)
+    Right ([OEachLine uVar cd], env')
 
   StmtDefer cleanup -> do
     cc <- checkClosed sp (childCheckEnv env) cleanup
@@ -765,7 +893,7 @@ checkOneOpen sp env = \case
           ValLit w -> " '" <> w <> "'"
           _        -> ""
     in Left (Diag sp ("external command" <> hint <> " inside an open prefix must use 'run' or 'chain'"))
-  StmtDef _ _    -> Right ([], env)
+  StmtDef _ _ _  -> Right ([], env)
 
 -- ---------------------------------------------------------------------------
 -- Let bindings, conditions, values, lists
@@ -776,43 +904,59 @@ checkLetBindings env0 = foldM step ([], env0)
     step (acc, env) (LetBinding (Located _ name) (Located sp rhs)) = case rhs of
       RhsVal v -> do
         cv <- checkVal env v
-        Right (acc ++ [OLetScalar name (CRhsVal cv)], bindScalar name env)
+        let (u, env') = allocVar name KindScalar env
+        Right (acc ++ [OLetScalar u (CRhsVal cv)], env')
       RhsList l -> do
         cl <- checkList env l
-        Right (acc ++ [OLetList name (CRhsList cl)], bindList name env)
+        let (u, env') = allocVar name KindList env
+        Right (acc ++ [OLetList u (CRhsList cl)], env')
       RhsEnvGet ev mdef doTake -> do
         md <- traverse (checkVal env) mdef
-        Right (acc ++ [OLetScalar name (CRhsEnvGet ev md doTake)], bindScalar name env)
+        let (u, env') = allocVar name KindScalar env
+        Right (acc ++ [OLetScalar u (CRhsEnvGet ev md doTake)], env')
       RhsCapture opts body -> do
         cb <- checkClosed sp (childCheckEnv env) body
-        Right (acc ++ [OLetScalar name (CRhsCapture opts cb)], bindScalar name env)
+        let (u, env') = allocVar name KindScalar env
+        Right (acc ++ [OLetScalar u (CRhsCapture opts cb)], env')
       RhsReadStdin chomp ->
-        Right (acc ++ [OLetScalar name (CRhsReadStdin chomp)], bindScalar name env)
+        let (u, env') = allocVar name KindScalar env
+        in Right (acc ++ [OLetScalar u (CRhsReadStdin chomp)], env')
       RhsGlob pat allowEmpty -> do
         cp <- checkVal env pat
-        Right (acc ++ [OLetList name (CRhsGlob cp allowEmpty)], bindList name env)
+        let (u, env') = allocVar name KindList env
+        Right (acc ++ [OLetList u (CRhsGlob cp allowEmpty)], env')
       RhsSplit delim target -> do
         cd <- checkVal env delim
         ct <- checkVal env target
-        Right (acc ++ [OLetList name (CRhsSplit cd ct)], bindList name env)
+        let (u, env') = allocVar name KindList env
+        Right (acc ++ [OLetList u (CRhsSplit cd ct)], env')
       RhsMetaGet key ->
         case metaText key (ceMeta env) of
-          Just t  -> Right (acc ++ [OLetScalar name (CRhsVal (CValLit t))], bindScalar name env)
+          Just t ->
+            let (u, env') = allocVar name KindScalar env
+            in Right (acc ++ [OLetScalar u (CRhsVal (CValLit t))], env')
           Nothing -> Left (Diag sp ("metadata key '" <> key <> "' is missing or not a scalar in 'meta { ... }'"))
       RhsMetaList key ->
         case metaTextList key (ceMeta env) of
-          Just ts -> Right (acc ++ [OLetList name (CRhsList (CListLit (map CValLit ts)))], bindList name env)
+          Just ts ->
+            let (u, env') = allocVar name KindList env
+            in Right (acc ++ [OLetList u (CRhsList (CListLit (map CValLit ts)))], env')
           Nothing -> Left (Diag sp ("metadata key '" <> key <> "' is missing or not a scalar list in 'meta { ... }'"))
       RhsCwd ->
-        Right (acc ++ [OLetScalar name CRhsCwd], bindScalar name env)
+        let (u, env') = allocVar name KindScalar env
+        in Right (acc ++ [OLetScalar u CRhsCwd], env')
       RhsPid ->
-        Right (acc ++ [OLetScalar name CRhsPid], bindScalar name env)
+        let (u, env') = allocVar name KindScalar env
+        in Right (acc ++ [OLetScalar u CRhsPid], env')
 
 checkCond :: CheckEnv -> Located CondExpr -> Either Diag CheckedCond
 checkCond env (Located sp c) = case c of
   CondExprBlock bs -> CCondBlock <$> checkClosed sp (childCheckEnv env) bs
   CondExprEq a b   -> CCondEq <$> checkVal env a <*> checkVal env b
   CondExprNeq a b  -> CCondNeq <$> checkVal env a <*> checkVal env b
+  CondExprExists p -> CCondExists <$> checkVal env p
+  CondExprIsFile p -> CCondIsFile <$> checkVal env p
+  CondExprIsDir p  -> CCondIsDir <$> checkVal env p
   CondExprNot sub  -> CCondNot <$> checkCond env sub
 
 checkVal :: CheckEnv -> Located ValExpr -> Either Diag CheckedVal
@@ -827,7 +971,7 @@ checkVal env (Located sp expr) = case expr of
 
 checkScalarVar :: Span -> CheckEnv -> Text -> Either Diag CheckedVal
 checkScalarVar sp env v = case Map.lookup v (ceVars env) of
-  Just KindScalar -> Right (CValVar v)
+  Just KindScalar -> Right (CValVar (Map.findWithDefault v v (ceRename env)))
   Just KindList   -> Left (Diag sp ("'" <> v <> "' is a list; splice it with '@" <> v <> "' instead of '$" <> v <> "'"))
   Nothing         -> Left (Diag sp ("unbound variable '$" <> v <> "'"))
 
@@ -837,7 +981,7 @@ checkList env (Located sp expr) = case expr of
     cargs <- mapM (checkArg env) items
     pure (groupListArgs cargs)
   ListVar v  -> case Map.lookup v (ceVars env) of
-    Just KindList   -> Right (CListVar v)
+    Just KindList   -> Right (CListVar (Map.findWithDefault v v (ceRename env)))
     Just KindScalar -> Left (Diag sp ("'" <> v <> "' is a scalar; reference it with '$" <> v <> "' instead of '@" <> v <> "'"))
     Nothing         -> Left (Diag sp ("unbound list variable '@" <> v <> "'"))
   where
@@ -887,12 +1031,28 @@ splitMatchArms = go [] Nothing
         PatWildcard -> go acc (Just body) rest
         PatVals ps  -> go ((ps, body) : acc) Nothing rest
 
-bindScalar :: Text -> CheckEnv -> CheckEnv
-bindScalar v env = env { ceVars = Map.insert v KindScalar (ceVars env) }
-
-bindList :: Text -> CheckEnv -> CheckEnv
-bindList v env = env { ceVars = Map.insert v KindList (ceVars env) }
+allocVar :: Text -> VarKind -> CheckEnv -> (Text, CheckEnv)
+allocVar v kind env
+  | ceInDef env || Map.member v (ceVars env) =
+      let n = ceFresh env
+          u = v <> "__" <> T.pack (show n)
+      in ( u
+         , env
+             { ceVars   = Map.insert v kind (ceVars env)
+             , ceRename = Map.insert v u (ceRename env)
+             , ceFresh  = n + 1
+             }
+         )
+  | otherwise =
+      ( v
+      , env
+          { ceVars   = Map.insert v kind (ceVars env)
+          , ceRename = Map.delete v (ceRename env)
+          }
+      )
 
 bindOptionalScalar :: Maybe (Located Text) -> CheckEnv -> (Maybe Text, CheckEnv)
-bindOptionalScalar Nothing env                = (Nothing, env)
-bindOptionalScalar (Just (Located _ v)) env   = (Just v, bindScalar v env)
+bindOptionalScalar Nothing env = (Nothing, env)
+bindOptionalScalar (Just (Located _ v)) env =
+  let (u, env') = allocVar v KindScalar env
+  in (Just u, env')

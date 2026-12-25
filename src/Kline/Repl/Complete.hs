@@ -54,7 +54,8 @@ klineNamespaceCombinators = sort
   [ "env.clear", "env.get", "env.load", "env.set", "env.take", "env.unset"
   , "fd.close", "fd.copy", "fd.heredoc", "fd.listen_tcp", "fd.listen_unix"
   , "fd.lock", "fd.move", "fd.open", "fd.redir", "fd.swap"
-  , "fs.cd", "fs.cwd", "fs.glob", "fs.umask"
+  , "fs.cd", "fs.cwd", "fs.exists", "fs.glob", "fs.is_dir", "fs.is_file"
+  , "fs.mkdir", "fs.umask", "fs.write"
   , "meta.get", "meta.list"
   , "ns.bind_ro", "ns.bind_rw", "ns.hostname", "ns.pivot_root", "ns.proc", "ns.remount_ro"
   , "ns.symlink", "ns.tmpfs", "ns.unshare"
@@ -75,7 +76,7 @@ klineKeywords =
 
 replDirectives :: [Text]
 replDirectives =
-  [ ":audit", ":entries", ":export", ":help", ":load", ":plan", ":quit", ":run", ":step", ":vars" ]
+  [ ":audit", ":entries", ":export", ":help", ":load", ":plan", ":quit", ":run", ":step", ":vars", ":verify" ]
 
 scopeSubcommands :: [Text]
 scopeSubcommands =
@@ -198,9 +199,13 @@ completeClause env mMod jobIds pathExecs fsEntries tokStart curTok priorWords
       let cands = ["%" <> T.pack (show j) | j <- sort jobIds]
       in mk True (filter (curTok `T.isPrefixOf`) cands)
 
-  -- 5. `:export [--snapshot|--replay]`
+  -- 5. `:export [--snapshot|--replay]` and `:plan [--hash|--diff <e1> <e2>]`
   | priorWords == [":export"] && "-" `T.isPrefixOf` curTok =
       mk True (filter (curTok `T.isPrefixOf`) ["--replay", "--snapshot"])
+  | priorWords == [":plan"] && "-" `T.isPrefixOf` curTok =
+      mk True (filter (curTok `T.isPrefixOf`) ["--diff", "--hash"])
+  | priorWords == [":plan", "--diff"] || (length priorWords == 3 && take 2 priorWords == [":plan", "--diff"]) =
+      mk True (filter (curTok `T.isPrefixOf`) entryNames)
 
   -- 6. `sec.seccomp profile=...`
   | priorWords == ["sec.seccomp"] =
@@ -255,7 +260,7 @@ completeClause env mMod jobIds pathExecs fsEntries tokStart curTok priorWords
     isPrefixOfWords (x : xs) (y : ys) = x == y && isPrefixOfWords xs ys
 
     isCommandPos [] = True
-    isCommandPos [w] = w `elem` [":audit", ":plan", "run", "exec", "chain"]
+    isCommandPos [w] = w `elem` [":audit", ":plan", ":verify", "run", "exec", "chain"]
     isCommandPos _ = False
 
 -- | IO wrapper for 'completePure' that inspects @$PATH@ executables (only when
@@ -274,7 +279,7 @@ completeAt env mMod jobIds cwdDir buf cursor = do
     Just _ -> pure (completePure env mMod jobIds [] [] buf cursor)
     Nothing -> do
       let (_, curTok, priorWords) = splitCompletionClause before
-          needPathExecs = (null priorWords || priorWords `elem` [[":audit"], [":plan"], ["run"], ["exec"], ["chain"]])
+          needPathExecs = (null priorWords || priorWords `elem` [[":audit"], [":plan"], [":verify"], ["run"], ["exec"], ["chain"]])
                        && not (":" `T.isPrefixOf` curTok)
                        && not ("/" `T.isInfixOf` curTok)
                        && not (any (`T.isPrefixOf` curTok) knownNamespaces)
@@ -346,7 +351,15 @@ computeLiveHint env prior cur =
        else if ":audit" `isWordPrefix` trimmed
          then previewClosed env (T.strip (T.drop 6 trimmed))
        else if ":plan" `isWordPrefix` trimmed
-         then previewClosed env (T.strip (T.drop 5 trimmed))
+         then
+           let rest = T.strip (T.drop 5 trimmed)
+           in if "--diff" `isWordPrefix` rest
+                then HintNone
+                else if "--hash" `isWordPrefix` rest
+                  then previewClosed env (T.strip (T.drop 6 rest))
+                  else previewClosed env rest
+       else if ":verify" `isWordPrefix` trimmed
+         then previewClosed env (T.strip (T.drop 7 trimmed))
        else
          previewGeneral env (stripTrailingAmp trimmed)
 

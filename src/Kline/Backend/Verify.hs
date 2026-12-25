@@ -27,8 +27,12 @@ module Kline.Backend.Verify
   , verifyWith
   , diffVerifySummaries
   , hasCapWidening
+  , renderVerifySummary
+  , renderVerifyJson
+  , renderCapDelta
   ) where
 
+import Data.Char (ord)
 import Data.List (nub)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -37,6 +41,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Word (Word64)
+import Numeric (showHex)
 import System.Posix.Types (Fd (..))
 
 import Kline.Algebra
@@ -197,6 +202,9 @@ checkCondVerify (CondBlock sub) ts = Just (unVerify sub (typestateForChild ts))
 checkCondVerify (CondNot c) ts     = checkCondVerify c ts
 checkCondVerify (CondEq _ _) _     = Nothing
 checkCondVerify (CondNeq _ _) _    = Nothing
+checkCondVerify (CondExists _) _   = Nothing
+checkCondVerify (CondIsFile _) _   = Nothing
+checkCondVerify (CondIsDir _) _    = Nothing
 
 runFdStep
   :: (FdState -> Either Text FdState)
@@ -244,6 +252,8 @@ instance KlineOpen Verify where
 
   kCd _ k         = k
   kUmask _ k      = k
+  kFsMkdir _ _ k  = k
+  kFsWrite _ _ _ _ k = k
   kEnvSet _ _ k   = k
   kEnvUnset _ k   = k
   kEnvClear _ k   = k
@@ -552,38 +562,46 @@ diffVerifySummaries old new =
            , not (Map.member src newBinds)
            ]
 
-      -- Landlock path rules & net rules
+      -- Landlock path rules & net rules (only compare path/port allowlists when
+      -- Landlock is active on both sides; turning Landlock on from unrestricted
+      -- is strictly a narrowing, and removing Landlock is already flagged above)
       oldLlPaths = Map.fromListWith max [(p, llAccessRank acc) | LLPath acc p <- vsLandlockRules old]
       newLlPaths = Map.fromListWith max [(p, llAccessRank acc) | LLPath acc p <- vsLandlockRules new]
-      llPathDeltas =
-        [ CapDelta CapWidened ("+ landlock " <> llRankName r <> ":" <> p)
-        | (p, r) <- Map.toAscList newLlPaths
-        , not (Map.member p oldLlPaths)
-        ]
-        ++ [ CapDelta CapWidened ("~ landlock " <> p <> " (" <> llRankName oldR <> " -> " <> llRankName newR <> ")")
-           | (p, newR) <- Map.toAscList newLlPaths
-           , Just oldR <- [Map.lookup p oldLlPaths]
-           , newR > oldR
-           ]
-        ++ [ CapDelta CapNarrowed ("~ landlock " <> p <> " (" <> llRankName oldR <> " -> " <> llRankName newR <> ")")
-           | (p, newR) <- Map.toAscList newLlPaths
-           , Just oldR <- [Map.lookup p oldLlPaths]
-           , newR < oldR
-           ]
-        ++ [ CapDelta CapNarrowed ("- landlock " <> llRankName r <> ":" <> p)
-           | (p, r) <- Map.toAscList oldLlPaths
-           , not (Map.member p newLlPaths)
-           ]
+      llPathDeltas
+        | secLandlocked oSec && secLandlocked nSec =
+            [ CapDelta CapWidened ("+ landlock " <> llRankName r <> ":" <> p)
+            | (p, r) <- Map.toAscList newLlPaths
+            , not (Map.member p oldLlPaths)
+            ]
+            ++ [ CapDelta CapWidened ("~ landlock " <> p <> " (" <> llRankName oldR <> " -> " <> llRankName newR <> ")")
+               | (p, newR) <- Map.toAscList newLlPaths
+               , Just oldR <- [Map.lookup p oldLlPaths]
+               , newR > oldR
+               ]
+            ++ [ CapDelta CapNarrowed ("~ landlock " <> p <> " (" <> llRankName oldR <> " -> " <> llRankName newR <> ")")
+               | (p, newR) <- Map.toAscList newLlPaths
+               , Just oldR <- [Map.lookup p oldLlPaths]
+               , newR < oldR
+               ]
+            ++ [ CapDelta CapNarrowed ("- landlock " <> llRankName r <> ":" <> p)
+               | (p, r) <- Map.toAscList oldLlPaths
+               , not (Map.member p newLlPaths)
+               ]
+        | otherwise = []
 
       oldLlNet = Set.fromList [(nk, pt) | LLNet nk pt <- vsLandlockRules old]
       newLlNet = Set.fromList [(nk, pt) | LLNet nk pt <- vsLandlockRules new]
-      llNetDeltas =
-        [ CapDelta CapWidened  ("+ landlock net " <> llNetLabel nk <> ":" <> T.pack (show pt))
-        | (nk, pt) <- Set.toAscList (Set.difference newLlNet oldLlNet)
-        ]
-        ++ [ CapDelta CapNarrowed ("- landlock net " <> llNetLabel nk <> ":" <> T.pack (show pt))
-           | (nk, pt) <- Set.toAscList (Set.difference oldLlNet newLlNet)
-           ]
+      oldNetRestr = secNetDenied oSec || not (Set.null oldLlNet)
+      newNetRestr = secNetDenied nSec || not (Set.null newLlNet)
+      llNetDeltas
+        | oldNetRestr && newNetRestr =
+            [ CapDelta CapWidened  ("+ landlock net " <> llNetLabel nk <> ":" <> T.pack (show pt))
+            | (nk, pt) <- Set.toAscList (Set.difference newLlNet oldLlNet)
+            ]
+            ++ [ CapDelta CapNarrowed ("- landlock net " <> llNetLabel nk <> ":" <> T.pack (show pt))
+               | (nk, pt) <- Set.toAscList (Set.difference oldLlNet newLlNet)
+               ]
+        | otherwise = []
 
       oldScopes = Set.fromList [sc | LLScope sc <- vsLandlockRules old]
       newScopes = Set.fromList [sc | LLScope sc <- vsLandlockRules new]
@@ -591,12 +609,17 @@ diffVerifySummaries old new =
         [ CapDelta CapWidened  ("- landlock scope:" <> scopeLabel sc) | sc <- Set.toAscList (Set.difference oldScopes newScopes) ]
           ++ [ CapDelta CapNarrowed ("+ landlock scope:" <> scopeLabel sc) | sc <- Set.toAscList (Set.difference newScopes oldScopes) ]
 
-      -- Kept capabilities
-      oldCaps = maybe Set.empty Set.fromList (vsKeptCaps old)
-      newCaps = maybe Set.empty Set.fromList (vsKeptCaps new)
-      capDeltas =
-        [ CapDelta CapWidened  ("+ cap:" <> capName c) | c <- Set.toAscList (Set.difference newCaps oldCaps) ]
-          ++ [ CapDelta CapNarrowed ("- cap:" <> capName c) | c <- Set.toAscList (Set.difference oldCaps newCaps) ]
+      -- Kept capabilities (Nothing = cap_drop never applied = full caps)
+      capDeltas = case (vsKeptCaps old, vsKeptCaps new) of
+        (Nothing, Nothing) -> []
+        (Nothing, Just []) -> [CapDelta CapNarrowed "+ cap_drop all"]
+        (Nothing, Just cs) -> [CapDelta CapNarrowed ("+ cap_drop (keep: " <> T.intercalate "," (map capName cs) <> ")")]
+        (Just _, Nothing)  -> [CapDelta CapWidened  "- cap_drop (removed)"]
+        (Just ocs, Just ncs) ->
+          let oldCaps = Set.fromList ocs
+              newCaps = Set.fromList ncs
+          in [ CapDelta CapWidened  ("+ cap:" <> capName c) | c <- Set.toAscList (Set.difference newCaps oldCaps) ]
+               ++ [ CapDelta CapNarrowed ("- cap:" <> capName c) | c <- Set.toAscList (Set.difference oldCaps newCaps) ]
 
       -- Static exec programs
       progAdded   = Set.toAscList (Set.difference (vsExecProgs new) (vsExecProgs old))
@@ -638,3 +661,159 @@ diffVerifySummaries old new =
 -- introduces an unbounded loop.
 hasCapWidening :: [CapDelta] -> Bool
 hasCapWidening = any (\d -> cdKind d == CapWidened)
+
+-- | Format a single semantic capability delta for CLI / REPL display.
+renderCapDelta :: CapDelta -> Text
+renderCapDelta (CapDelta kind desc) = case kind of
+  CapWidened  -> "[WIDENED]  " <> desc
+  CapNarrowed -> "[NARROWED] " <> desc
+  CapChanged  -> "[CHANGED]  " <> desc
+
+-- | Render a human-readable capability manifest from a 'VerifySummary'.
+renderVerifySummary :: VerifySummary -> Text
+renderVerifySummary s =
+  let sec = vsPeakSec s
+      boolT b = if b then "true" else "false"
+      nss = map nsName (Set.toAscList (vsNamespaces s))
+      nsLine =
+        if null nss
+          then "none"
+          else T.intercalate ", " nss <> " (map_root=" <> boolT (vsMapRoot s) <> ")"
+      mountsTxt =
+        if null (vsMounts s)
+          then "none"
+          else T.intercalate ", " (map renderCapMount (reverse (vsMounts s)))
+      llTxt =
+        if null (vsLandlockRules s)
+          then "none"
+          else T.intercalate ", " (map renderLL (vsLandlockRules s))
+      scTxt =
+        if null (vsSeccompSpecs s)
+          then "none"
+          else T.intercalate ", " (map renderSc (vsSeccompSpecs s))
+      capsTxt = case vsKeptCaps s of
+        Nothing -> "unmodified"
+        Just [] -> "none (all dropped)"
+        Just cs -> T.intercalate ", " (map capName cs)
+      fdListTxt fds = "[" <> T.intercalate ", " [T.pack (show n) | Fd n <- Set.toAscList fds] <> "]"
+      rlimTxt =
+        if Map.null (vsRlimits s)
+          then "none"
+          else T.intercalate ", "
+            [ rlimitName k <> "=" <> if v == maxBound then "unlimited" else T.pack (show v)
+            | (k, v) <- Map.toAscList (vsRlimits s)
+            ]
+      progsTxt =
+        if Set.null (vsExecProgs s)
+          then "none"
+          else T.intercalate ", " (Set.toAscList (vsExecProgs s))
+  in T.unlines
+       [ "sec:        no_new_privs=" <> boolT (secNoNewPrivs sec)
+           <> " landlock=" <> boolT (secLandlocked sec)
+           <> " net_denied=" <> boolT (secNetDenied sec)
+           <> " seccomp=" <> boolT (secSeccomped sec)
+           <> " caps_dropped=" <> boolT (secCapsDropped sec)
+       , "namespaces: " <> nsLine
+       , "pivot_root: " <> boolT (vsPivotRoot s)
+       , "mounts:     " <> mountsTxt
+       , "landlock:   " <> llTxt
+       , "seccomp:    " <> scTxt
+       , "kept_caps:  " <> capsTxt
+       , "fds:        locked=" <> fdListTxt (vsLockedFds s)
+           <> " sealed=" <> fdListTxt (vsSealedFds s)
+           <> " sockets=" <> fdListTxt (vsSocketFds s)
+       , "rlimits:    " <> rlimTxt
+       , "exec_progs: " <> progsTxt
+       , "bounded:    " <> boolT (not (vsHasUnboundedRepeat s))
+           <> " (uses_fork=" <> boolT (vsUsesFork s) <> ")"
+       ]
+
+-- | Render a deterministic zero-dependency JSON representation of a 'VerifySummary'.
+renderVerifyJson :: VerifySummary -> Text
+renderVerifyJson s =
+  let sec = vsPeakSec s
+      jBool b = if b then "true" else "false"
+      jStr t = "\"" <> T.concatMap escJsonChar t <> "\""
+      jArr xs = "[" <> T.intercalate ", " xs <> "]"
+      jFds fds = jArr [T.pack (show n) | Fd n <- Set.toAscList fds]
+      jCaps = case vsKeptCaps s of
+        Nothing -> "null"
+        Just cs -> jArr (map (jStr . capName) cs)
+      jRlims =
+        "{" <> T.intercalate ", "
+          [ jStr (rlimitName k) <> ": " <> if v == maxBound then "\"unlimited\"" else T.pack (show v)
+          | (k, v) <- Map.toAscList (vsRlimits s)
+          ] <> "}"
+      jSec =
+        "{" <> T.intercalate ", "
+          [ "\"no_new_privs\": "    <> jBool (secNoNewPrivs sec)
+          , "\"landlock\": "        <> jBool (secLandlocked sec)
+          , "\"net_denied\": "      <> jBool (secNetDenied sec)
+          , "\"seccomp\": "         <> jBool (secSeccomped sec)
+          , "\"caps_dropped\": "    <> jBool (secCapsDropped sec)
+          , "\"mount_blocked\": "   <> jBool (secMountBlocked sec)
+          , "\"unshare_blocked\": " <> jBool (secUnshareBlocked sec)
+          , "\"has_mount_ns\": "    <> jBool (secHasMountNs sec)
+          , "\"has_net_ns\": "      <> jBool (secHasNetNs sec)
+          , "\"has_uts_ns\": "      <> jBool (secHasUtsNs sec)
+          , "\"has_pid_ns\": "      <> jBool (secHasPidNs sec)
+          ] <> "}"
+  in T.unlines
+       [ "{"
+       , "  \"sec\": "        <> jSec <> ","
+       , "  \"namespaces\": " <> jArr (map (jStr . nsName) (Set.toAscList (vsNamespaces s))) <> ","
+       , "  \"map_root\": "   <> jBool (vsMapRoot s) <> ","
+       , "  \"pivot_root\": " <> jBool (vsPivotRoot s) <> ","
+       , "  \"mounts\": "     <> jArr (map (jStr . renderCapMount) (reverse (vsMounts s))) <> ","
+       , "  \"landlock\": "   <> jArr (map (jStr . renderLL) (vsLandlockRules s)) <> ","
+       , "  \"seccomp\": "    <> jArr (map (jStr . renderSc) (vsSeccompSpecs s)) <> ","
+       , "  \"kept_caps\": "  <> jCaps <> ","
+       , "  \"locked_fds\": " <> jFds (vsLockedFds s) <> ","
+       , "  \"sealed_fds\": " <> jFds (vsSealedFds s) <> ","
+       , "  \"socket_fds\": " <> jFds (vsSocketFds s) <> ","
+       , "  \"rlimits\": "    <> jRlims <> ","
+       , "  \"exec_progs\": " <> jArr (map jStr (Set.toAscList (vsExecProgs s))) <> ","
+       , "  \"bounded\": "    <> jBool (not (vsHasUnboundedRepeat s)) <> ","
+       , "  \"uses_fork\": "  <> jBool (vsUsesFork s)
+       , "}"
+       ]
+  where
+    escJsonChar = \case
+      '\\' -> "\\\\"
+      '"'  -> "\\\""
+      '\n' -> "\\n"
+      '\r' -> "\\r"
+      '\t' -> "\\t"
+      c | ord c < 0x20 ->
+            let h = showHex (ord c) ""
+            in "\\u" <> T.pack (replicate (4 - length h) '0' <> h)
+        | otherwise -> T.singleton c
+
+renderCapMount :: CapMount -> Text
+renderCapMount = \case
+  CapTmpfs tgt Nothing    -> "tmpfs:" <> tgt
+  CapTmpfs tgt (Just sz)  -> "tmpfs:" <> tgt <> " (size=" <> T.pack (show sz) <> ")"
+  CapBindRo src dst       -> "bind_ro:" <> src <> " -> " <> dst
+  CapBindRw src dst       -> "bind_rw:" <> src <> " -> " <> dst
+  CapPivotRoot nr         -> "pivot_root:" <> nr
+  CapRemountRo tgt        -> "remount_ro:" <> tgt
+  CapMountProc tgt        -> "proc:" <> tgt
+
+renderLL :: LandlockRule Text -> Text
+renderLL = \case
+  LLPath LLRead p          -> "ro:" <> p
+  LLPath LLReadExec p      -> "rx:" <> p
+  LLPath LLReadWrite p     -> "rw:" <> p
+  LLPath LLReadWriteExec p -> "rwx:" <> p
+  LLNet LLBindTcp pt       -> "tcp_bind:" <> T.pack (show pt)
+  LLNet LLConnectTcp pt    -> "tcp_connect:" <> T.pack (show pt)
+  LLNet LLBindUdp pt       -> "udp_bind:" <> T.pack (show pt)
+  LLNet LLConnectUdp pt    -> "udp_connect:" <> T.pack (show pt)
+  LLNetNone                -> "net:none"
+  LLScope LLScopeSignals      -> "scope:signals"
+  LLScope LLScopeAbstractUnix -> "scope:abstract_unix"
+
+renderSc :: SeccompSpec Text -> Text
+renderSc = \case
+  SeccompByProfile p -> "profile=" <> seccompProfileName p
+  SeccompByFile fp   -> "file=" <> fp

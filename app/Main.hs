@@ -18,6 +18,7 @@ module Main (main) where
 
 import Data.List (stripPrefix)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
@@ -25,9 +26,19 @@ import System.Environment (getArgs)
 import System.Exit (ExitCode (..), exitWith)
 import System.IO (hIsTerminalDevice, hPutStrLn, stderr, stdin)
 
+import Kline.Algebra (KlineTerm)
 import Kline.Backend.Plan (planSha256, renderPlan)
 import Kline.Backend.Posix (runPosix)
-import Kline.Backend.Verify (VerifySummary (..), verifyReport)
+import Kline.Backend.Verify
+  ( VerifySummary (..)
+  , diffVerifySummaries
+  , hasCapWidening
+  , renderCapDelta
+  , renderVerifyJson
+  , renderVerifySummary
+  , verifyReport
+  )
+import Kline.Cont (Closed)
 import Kline.Frontend.AST (Script (..), Stmt (..))
 import Kline.Frontend.Check
   ( CheckedClosed (..)
@@ -41,7 +52,7 @@ import Kline.Frontend.Lower (lowerScript)
 import Kline.Frontend.Meta (Meta, renderMetaJson, renderMetaKV)
 import Kline.Frontend.Parser (parseScript)
 import Kline.Frontend.Span (Diag, Located (..), formatDiag)
-import Kline.Hooks (loadModuleFile, loadPrefixFile, loadScriptFile)
+import Kline.Hooks (LoadedHook, loadHookDir, loadModuleFile, loadPrefixFile, loadScriptFile, runStageWithHooks)
 import Kline.Repl
   ( ReplConfig (..)
   , StepConfig (..)
@@ -55,16 +66,18 @@ import Kline.Repl
 usage :: String
 usage = unlines
   [ "Usage:"
-  , "  kline                                             Interactive sandbox REPL (when stdin is a TTY)"
-  , "  kline repl [--load=<f>] [--scope-entry=<f>:<e>]   Start interactive sandbox & supervision REPL"
-  , "  kline step [--ops] [--entry=<e>] <f> [entries..]  Interactive audited entry / op-level debugger"
-  , "  kline <script.kl> [args...]                       Run a .kl script (shebang-compatible)"
-  , "  kline run [--entry=<name>] <script.kl> [args...]  Run a .kl script or recipe entry"
-  , "  kline -c <script> [args...]                       Run an inline .kl script"
-  , "  kline check [--prefix|--bounded] <script.kl|->    Parse and statically verify a script/prefix"
-  , "  kline plan [--hash] [--entry=<name>] <f|->        Show the continuation plan (or SHA-256) without running"
-  , "  kline meta [--kv] <script.kl|->                   Print static meta { ... } (JSON or --kv)"
-  , "  kline entries <script.kl|->                       List named entry blocks in a recipe"
+  , "  kline                                                      Interactive sandbox REPL (when stdin is a TTY)"
+  , "  kline repl [--load=<f>] [--scope-entry=<f>:<e>]            Start interactive sandbox & supervision REPL"
+  , "  kline step [--ops] [--entry=<e>] <f> [entries..]           Interactive audited entry / op-level debugger"
+  , "  kline <script.kl> [args...]                                Run a .kl script (shebang-compatible)"
+  , "  kline run [--entry=<e>] [--hooks-dir=<d> --stage=<S>] <f>  Run a .kl script or recipe entry"
+  , "  kline -c <script> [args...]                                Run an inline .kl script"
+  , "  kline check [--prefix|--bounded] <script.kl|->             Parse and statically verify a script/prefix"
+  , "  kline verify [--json] [--entry=<e>] [--hooks-dir=...] <f>  Extract and print static capability manifest"
+  , "  kline diff [--fail-on-widening] [--entry=<e>] <old> <new>  Semantic capability diff between two scripts"
+  , "  kline plan [--hash] [--entry=<e>] [--hooks-dir=...] <f|->  Show the continuation plan (or SHA-256)"
+  , "  kline meta [--kv] <script.kl|->                            Print static meta { ... } (JSON or --kv)"
+  , "  kline entries <script.kl|->                                List named entry blocks in a recipe"
   ]
 
 dieDiag :: Diag -> IO a
@@ -111,19 +124,66 @@ extractStaticMeta path = do
     step acc (Located _ (StmtMeta fields)) = Map.union (fmap locVal fields) acc
     step acc _                             = acc
 
-parsePlanFlags :: [String] -> Either String (Bool, Maybe Text, [String])
-parsePlanFlags = go False Nothing
+data ExecOpts = ExecOpts
+  { eoHash            :: !Bool
+  , eoJson            :: !Bool
+  , eoFailOnWidening  :: !Bool
+  , eoEntry           :: !(Maybe Text)
+  , eoHooksDir        :: !(Maybe FilePath)
+  , eoStage           :: !(Maybe Text)
+  , eoTarget          :: !(Maybe Text)
+  }
+
+defaultExecOpts :: ExecOpts
+defaultExecOpts = ExecOpts
+  { eoHash           = False
+  , eoJson           = False
+  , eoFailOnWidening = False
+  , eoEntry          = Nothing
+  , eoHooksDir       = Nothing
+  , eoStage          = Nothing
+  , eoTarget         = Nothing
+  }
+
+parseExecOpts :: [String] -> Either String (ExecOpts, [String])
+parseExecOpts = go defaultExecOpts
   where
-    go _ mEnt ("--hash" : rest) = go True mEnt rest
-    go h _ ("--entry" : name : rest) = go h (Just (T.pack name)) rest
-    go _ _ ["--entry"] = Left "--entry requires a name"
-    go h mEnt (arg : rest)
+    go o ("--hash" : rest)             = go o { eoHash = True } rest
+    go o ("--json" : rest)             = go o { eoJson = True } rest
+    go o ("--fail-on-widening" : rest) = go o { eoFailOnWidening = True } rest
+    go o ("--entry" : name : rest)     = go o { eoEntry = Just (T.pack name) } rest
+    go _ ["--entry"]                   = Left "--entry requires a name"
+    go o ("--hooks-dir" : d : rest)    = go o { eoHooksDir = Just d } rest
+    go _ ["--hooks-dir"]               = Left "--hooks-dir requires a directory"
+    go o ("--stage" : s : rest)        = go o { eoStage = Just (T.pack s) } rest
+    go _ ["--stage"]                   = Left "--stage requires a stage name"
+    go o ("--target" : t : rest)       = go o { eoTarget = Just (T.pack t) } rest
+    go _ ["--target"]                  = Left "--target requires a target name"
+    go o (arg : rest)
       | Just name <- stripPrefix "--entry=" arg =
-          if null name
-            then Left "--entry= requires a non-empty name"
-            else go h (Just (T.pack name)) rest
-      | otherwise = Right (h, mEnt, arg : rest)
-    go h mEnt [] = Right (h, mEnt, [])
+          if null name then Left "--entry= requires a non-empty name" else go o { eoEntry = Just (T.pack name) } rest
+      | Just d <- stripPrefix "--hooks-dir=" arg =
+          if null d then Left "--hooks-dir= requires a directory" else go o { eoHooksDir = Just d } rest
+      | Just s <- stripPrefix "--stage=" arg =
+          if null s then Left "--stage= requires a stage name" else go o { eoStage = Just (T.pack s) } rest
+      | Just t <- stripPrefix "--target=" arg =
+          if null t then Left "--target= requires a target name" else go o { eoTarget = Just (T.pack t) } rest
+      | otherwise = Right (o, arg : rest)
+    go o [] = Right (o, [])
+
+loadHooksOpt :: ExecOpts -> IO (Maybe ([LoadedHook], Text, Text))
+loadHooksOpt opts = case (eoHooksDir opts, eoStage opts) of
+  (Nothing, Nothing) -> pure Nothing
+  (Just _, Nothing)  -> dieMsg "--hooks-dir requires --stage=<stage>"
+  (Nothing, Just _)  -> dieMsg "--stage requires --hooks-dir=<dir>"
+  (Just dir, Just stage) -> do
+    hs <- loadHookDir dir >>= either dieDiag pure
+    pure (Just (hs, stage, fromMaybe "*" (eoTarget opts)))
+
+composeWithHooksOpt :: KlineTerm r => Maybe ([LoadedHook], Text, Text) -> CheckedClosed -> Closed r
+composeWithHooksOpt Nothing checked = lowerScript checked
+composeWithHooksOpt (Just (hs, stage, target)) checked =
+  runStageWithHooks hs stage target (pure ()) (lowerScript checked)
 
 checkModuleBounded :: CheckedModule -> Either Text ()
 checkModuleBounded cm =
@@ -138,12 +198,6 @@ checkModuleBounded cm =
         | vsHasUnboundedRepeat s ->
             Left ("bounded check failed: entry '" <> nm <> "' contains an unbounded 'repeat' (specify 'max=N')")
         | otherwise -> Right ()
-
-parseEntryFlag :: [String] -> Either String (Maybe Text, [String])
-parseEntryFlag args = case parsePlanFlags args of
-  Left err             -> Left err
-  Right (True, _, _)   -> Left "unknown option '--hash' for 'run'"
-  Right (False, m, rs) -> Right (m, rs)
 
 parseReplFlags :: [String] -> IO ReplConfig
 parseReplFlags = go defaultReplConfig
@@ -281,25 +335,69 @@ main = do
                else mapM_ (TIO.putStrLn . fst) (Map.toAscList (cmEntries m))
         else mapM_ TIO.putStrLn (cmEntryOrder m)
 
-    ("plan" : rest) ->
-      case parsePlanFlags rest of
+    ("verify" : rest) ->
+      case parseExecOpts rest of
         Left err -> dieMsg (T.pack err)
-        Right (wantHash, mEntry, path : _) -> do
-          checked <- compileFileEntry mEntry path
-          if wantHash
-            then TIO.putStrLn (planSha256 (lowerScript checked))
-            else TIO.putStr (renderPlan (lowerScript checked))
-        Right (_, _, []) -> do
+        Right (opts, path : _) -> do
+          mHooks <- loadHooksOpt opts
+          checked <- compileFileEntry (eoEntry opts) path
+          case verifyReport (composeWithHooksOpt mHooks checked) of
+            Left errs -> do
+              mapM_ (\e -> TIO.hPutStrLn stderr ("kline: verify: " <> e)) errs
+              exitWith (ExitFailure 100)
+            Right summary ->
+              TIO.putStr (if eoJson opts then renderVerifyJson summary else renderVerifySummary summary)
+        Right (_, []) -> do
+          hPutStrLn stderr "kline: verify requires a script path"
+          hPutStrLn stderr usage
+          exitWith (ExitFailure 100)
+
+    ("diff" : rest) ->
+      case parseExecOpts rest of
+        Left err -> dieMsg (T.pack err)
+        Right (opts, oldPath : newPath : _) -> do
+          oldC <- compileFileEntry (eoEntry opts) oldPath
+          newC <- compileFileEntry (eoEntry opts) newPath
+          oldS <- either (\es -> dieMsg ("verify old: " <> T.intercalate "; " es)) pure (verifyReport (lowerScript oldC))
+          newS <- either (\es -> dieMsg ("verify new: " <> T.intercalate "; " es)) pure (verifyReport (lowerScript newC))
+          let deltas = diffVerifySummaries oldS newS
+          if null deltas
+            then TIO.putStrLn "no capability changes"
+            else mapM_ (TIO.putStrLn . renderCapDelta) deltas
+          if eoFailOnWidening opts && hasCapWidening deltas
+            then do
+              TIO.hPutStrLn stderr "kline: diff: capability widening detected (--fail-on-widening)"
+              exitWith (ExitFailure 1)
+            else pure ()
+        Right (_, _) -> do
+          hPutStrLn stderr "kline: diff requires two script paths: kline diff <old.kl> <new.kl>"
+          hPutStrLn stderr usage
+          exitWith (ExitFailure 100)
+
+    ("plan" : rest) ->
+      case parseExecOpts rest of
+        Left err -> dieMsg (T.pack err)
+        Right (opts, path : _) -> do
+          mHooks <- loadHooksOpt opts
+          checked <- compileFileEntry (eoEntry opts) path
+          let prog = composeWithHooksOpt mHooks checked
+          if eoHash opts
+            then TIO.putStrLn (planSha256 prog)
+            else TIO.putStr (renderPlan prog)
+        Right (_, []) -> do
           hPutStrLn stderr "kline: plan requires a script path"
           hPutStrLn stderr usage
           exitWith (ExitFailure 100)
 
     ("run" : rest) ->
-      case parseEntryFlag rest of
+      case parseExecOpts rest of
         Left err -> dieMsg (T.pack err)
-        Right (mEntry, path : scriptRest) -> do
-          checked <- compileFileEntry mEntry path
-          code <- runPosix (map T.pack (stripLeadingDashDash scriptRest)) (lowerScript checked)
+        Right (opts, _) | eoHash opts || eoJson opts || eoFailOnWidening opts ->
+          dieMsg "unknown option for 'run'"
+        Right (opts, path : scriptRest) -> do
+          mHooks <- loadHooksOpt opts
+          checked <- compileFileEntry (eoEntry opts) path
+          code <- runPosix (map T.pack (stripLeadingDashDash scriptRest)) (composeWithHooksOpt mHooks checked)
           exitInt code
         Right (_, []) -> do
           hPutStrLn stderr "kline: run requires a script path"

@@ -254,6 +254,9 @@ renderArgs = T.unwords . map \case
 renderCondLines :: Cond Plan (Val Plan) -> State Int [Text]
 renderCondLines (CondEq a b)  = pure [renderVal a <> " == " <> renderVal b]
 renderCondLines (CondNeq a b) = pure [renderVal a <> " != " <> renderVal b]
+renderCondLines (CondExists p) = pure ["fs.exists " <> renderVal p]
+renderCondLines (CondIsFile p) = pure ["fs.is_file " <> renderVal p]
+renderCondLines (CondIsDir p)  = pure ["fs.is_dir " <> renderVal p]
 renderCondLines (CondNot c)   = do
   ls <- renderCondLines c
   pure $ case ls of
@@ -353,6 +356,13 @@ instance KlineOpen Plan where
 
   kCd dir (Plan k)       = Plan ((("fs.cd " <> renderVal dir) :) <$> k)
   kUmask mode (Plan k)   = Plan ((("fs.umask 0" <> T.pack (showOct mode "")) :) <$> k)
+  kFsMkdir path mode (Plan k) =
+    let mTxt = if mode == 0o755 then "" else " mode=0" <> T.pack (showOct mode "")
+    in Plan ((("fs.mkdir " <> renderVal path <> mTxt) :) <$> k)
+  kFsWrite path content mode atomic (Plan k) =
+    let mTxt = if mode == 0o644 then "" else " mode=0" <> T.pack (showOct mode "")
+        aTxt = if atomic then " atomic=true" else ""
+    in Plan ((("fs.write " <> renderVal path <> " " <> renderVal content <> mTxt <> aTxt) :) <$> k)
   kEnvSet n v (Plan k)   = Plan ((("env.set " <> n <> " " <> renderVal v) :) <$> k)
   kEnvUnset n (Plan k)   = Plan ((("env.unset " <> n) :) <$> k)
   kEnvClear ks (Plan k)  =

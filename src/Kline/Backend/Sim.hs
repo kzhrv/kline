@@ -20,6 +20,8 @@ import Data.List (sort)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes)
+import Data.Set (Set)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -53,6 +55,7 @@ data MockOS = MockOS
   , simStdin       :: !Text
   , simStdout      :: !Text
   , simFiles       :: !(Map Text Text)
+  , simDirs        :: !(Set Text)
   , simArgs        :: ![Text]
   , simPid         :: !Int
   , simNextPid     :: !Int
@@ -113,6 +116,7 @@ defaultMockOS = MockOS
   , simStdin       = ""
   , simStdout      = ""
   , simFiles       = Map.empty
+  , simDirs        = Set.singleton "/"
   , simArgs        = []
   , simPid         = 100
   , simNextPid     = 101
@@ -177,6 +181,7 @@ forkSim captureOut (Sim child) = do
           parent' = parent
             { simNextPid     = simNextPid childEnd
             , simFiles       = simFiles childEnd
+            , simDirs        = simDirs childEnd
             , simLog         = simLog childEnd
             , simCgroupKills = simCgroupKills childEnd
             , simSteps       = simSteps childEnd
@@ -192,7 +197,60 @@ evalCondSim (CondBlock sub) = do
   pure (code == 0)
 evalCondSim (CondEq (SimVal a) (SimVal b))  = pure (a == b)
 evalCondSim (CondNeq (SimVal a) (SimVal b)) = pure (a /= b)
+evalCondSim (CondExists (SimVal p)) = gets (simPathExists p)
+evalCondSim (CondIsFile (SimVal p)) = gets (simPathIsFile p)
+evalCondSim (CondIsDir (SimVal p))  = gets (simPathIsDir p)
 evalCondSim (CondNot c)   = not <$> evalCondSim c
+
+normSimPath :: Text -> Text -> Text
+normSimPath cwdDir raw =
+  let combined =
+        if "/" `T.isPrefixOf` raw
+          then raw
+          else ensureSlash cwdDir <> raw
+      segs = resolve [] (filter (not . T.null) (T.splitOn "/" combined))
+  in "/" <> T.intercalate "/" segs
+  where
+    resolve acc []             = reverse acc
+    resolve acc ("." : rest)   = resolve acc rest
+    resolve [] (".." : rest)   = resolve [] rest
+    resolve (_ : xs) (".." : r) = resolve xs r
+    resolve acc (s : rest)     = resolve (s : acc) rest
+
+simAncestors :: Text -> [Text]
+simAncestors p =
+  let segs = filter (not . T.null) (T.splitOn "/" p)
+  in "/" : go "" segs
+  where
+    go _ [] = []
+    go acc (s : ss) =
+      let next = acc <> "/" <> s
+      in next : go next ss
+
+simParentDir :: Text -> Text
+simParentDir p =
+  let segs = filter (not . T.null) (T.splitOn "/" p)
+  in case segs of
+       []  -> "/"
+       [_] -> "/"
+       _   -> "/" <> T.intercalate "/" (init segs)
+
+simPathIsFile :: Text -> MockOS -> Bool
+simPathIsFile p st =
+  let np = normSimPath (simCwd st) p
+  in Map.member np (simFiles st) || Map.member p (simFiles st)
+
+simPathIsDir :: Text -> MockOS -> Bool
+simPathIsDir p st =
+  let np  = normSimPath (simCwd st) p
+      pfx = ensureSlash np
+  in np == "/"
+       || Set.member np (simDirs st)
+       || any (T.isPrefixOf pfx) (Map.keys (simFiles st))
+       || any (T.isPrefixOf pfx) (Set.toList (simDirs st))
+
+simPathExists :: Text -> MockOS -> Bool
+simPathExists p st = simPathIsFile p st || simPathIsDir p st
 
 expandArgsSim :: [Arg (Val Sim) (ListVal Sim)] -> [Text]
 expandArgsSim = concatMap \case
@@ -293,6 +351,30 @@ instance KlineOpen Sim where
   kUmask mode (Sim k) = Sim $ do
     modify' (\s -> s { simUmask = mode })
     k
+
+  kFsMkdir (SimVal path) _mode (Sim k) = Sim $ do
+    st <- get
+    let np = normSimPath (simCwd st) path
+    if simPathReadOnly np (simMounts st) || not (landlockAllowsPath OpenWrite np (simLandlock st))
+      then pure 111
+      else if Map.member np (simFiles st)
+        then pure 111
+        else do
+          modify' (\s -> s { simDirs = foldr Set.insert (simDirs s) (simAncestors np) })
+          k
+
+  kFsWrite (SimVal path) (SimVal content) _mode _atomic (Sim k) = Sim $ do
+    st <- get
+    let np = normSimPath (simCwd st) path
+    if simPathReadOnly np (simMounts st) || not (landlockAllowsPath OpenWrite np (simLandlock st))
+      then pure 111
+      else do
+        let parentD = simParentDir np
+        modify' $ \s -> s
+          { simFiles = Map.insert np content (simFiles s)
+          , simDirs  = foldr Set.insert (simDirs s) (simAncestors parentD)
+          }
+        k
 
   kEnvSet name (SimVal val) (Sim k) = Sim $ do
     modify' (\s -> s { simEnv = Map.insert name val (simEnv s) })
@@ -463,6 +545,7 @@ instance KlineOpen Sim where
         modify' $ \s -> s
           { simMounts = simMounts s ++ [SimTmpfs target msz]
           , simFiles  = Map.filterWithKey (\p _ -> p /= target && not (T.isPrefixOf pfx p)) (simFiles s)
+          , simDirs   = Set.insert target (Set.filter (\p -> p /= target && not (T.isPrefixOf pfx p)) (simDirs s))
           }
         k
 
@@ -483,9 +566,16 @@ instance KlineOpen Sim where
                 | (p, content) <- Map.toList (simFiles s)
                 , T.isPrefixOf srcPfx p
                 ]
+              mappedDirs = Set.fromList $
+                [ dst | Set.member src (simDirs s) ] ++
+                [ dstPfx <> T.drop (T.length srcPfx) d
+                | d <- Set.toList (simDirs s)
+                , T.isPrefixOf srcPfx d
+                ]
           in s
             { simMounts = simMounts s ++ [SimBind src dst ro]
             , simFiles  = Map.union mapped (simFiles s)
+            , simDirs   = Set.union mappedDirs (simDirs s)
             }
         k
 
@@ -509,10 +599,16 @@ instance KlineOpen Sim where
                 | (p, content) <- Map.toList (simFiles s)
                 , T.isPrefixOf rootPfx p
                 ]
+              rerootedDirs = Set.insert "/" $ Set.fromList
+                [ "/" <> T.drop (T.length rootPfx) d
+                | d <- Set.toList (simDirs s)
+                , T.isPrefixOf rootPfx d
+                ]
           in s
             { simCwd    = "/"
             , simMounts = simMounts s ++ [SimPivotRoot newRoot]
             , simFiles  = rerooted
+            , simDirs   = rerootedDirs
             }
         k
 

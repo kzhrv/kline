@@ -209,6 +209,8 @@ parseSingleStmt = do
       "fs.cd"     -> parseCd
       "umask"     -> parseUmask
       "fs.umask"  -> parseUmask
+      "fs.mkdir"  -> parseFsMkdir
+      "fs.write"  -> parseFsWrite
       "env.set"   -> parseEnvSet
       "env.unset" -> parseEnvUnset
       "env.clear" -> parseEnvClear
@@ -346,8 +348,21 @@ parseDef :: P (Located Stmt)
 parseDef = do
   sp0 <- locSpan <$> next
   name <- expectWord "definition name"
+  params <- parseDefParams
   body <- parseBlock
-  pure (Located sp0 (StmtDef name body))
+  pure (Located sp0 (StmtDef name params body))
+
+parseDefParams :: P [DefParam]
+parseDefParams = do
+  t <- peek
+  case locVal t of
+    TokVar v -> do
+      _ <- next
+      (DefParam (locSpan t) KindScalar v :) <$> parseDefParams
+    TokListVar v -> do
+      _ <- next
+      (DefParam (locSpan t) KindList v :) <$> parseDefParams
+    _ -> pure []
 
 parseLet :: P (Located Stmt)
 parseLet = do
@@ -464,6 +479,51 @@ parseUmask = do
   case parseOctal w of
     Just m  -> pure (Located sp (StmtUmask m))
     Nothing -> failAt wsp ("invalid octal umask: '" <> w <> "'")
+
+parseFsMkdir :: P (Located Stmt)
+parseFsMkdir = do
+  sp <- locSpan <$> next
+  dir <- parseValExpr
+  mode <- parseOptionalOctalOpt "mode" 0o755
+  pure (Located sp (StmtFsMkdir dir mode))
+
+parseFsWrite :: P (Located Stmt)
+parseFsWrite = do
+  sp <- locSpan <$> next
+  path <- parseValExpr
+  content <- parseValExpr
+  (mode, atomic) <- parseFsWriteOpts 0o644 False
+  pure (Located sp (StmtFsWrite path content mode atomic))
+  where
+    parseFsWriteOpts mode atomic = do
+      t <- peek
+      case locVal t of
+        TokWord "mode" -> do
+          _ <- next
+          _ <- expect TokEq "'='"
+          Located msp mw <- expectWord "octal mode (e.g. 0644)"
+          case parseOctal mw of
+            Just m  -> parseFsWriteOpts m atomic
+            Nothing -> failAt msp ("invalid octal mode: '" <> mw <> "'")
+        TokWord "atomic" -> do
+          _ <- next
+          _ <- expect TokEq "'='"
+          b <- parseBoolLit
+          parseFsWriteOpts mode b
+        _ -> pure (mode, atomic)
+
+parseOptionalOctalOpt :: Text -> FileMode -> P FileMode
+parseOptionalOctalOpt key defMode = do
+  t <- peek
+  case locVal t of
+    TokWord w | w == key -> do
+      _ <- next
+      _ <- expect TokEq "'='"
+      Located msp mw <- expectWord ("octal " <> key <> " (e.g. 0755)")
+      case parseOctal mw of
+        Just m  -> pure m
+        Nothing -> failAt msp ("invalid octal " <> key <> ": '" <> mw <> "'")
+    _ -> pure defMode
 
 parseEnvSet :: P (Located Stmt)
 parseEnvSet = do
@@ -1265,15 +1325,28 @@ parseBareStmt = do
 parseCondExpr :: P (Located CondExpr)
 parseCondExpr = do
   t <- peek
-  case locVal t of
-    TokBang -> do
+  mt2 <- peekNext
+  case (locVal t, fmap locVal mt2) of
+    (TokBang, _) -> do
       sp <- locSpan <$> next
       sub <- parseCondExpr
       pure (Located (spanJoin sp (locSpan sub)) (CondExprNot sub))
-    TokLBrace -> do
+    (TokLBrace, _) -> do
       sp <- locSpan <$> peek
       body <- parseBlock
       pure (Located sp (CondExprBlock body))
+    (TokWord "fs.exists", nextTok) | nextTok /= Just TokEqEq && nextTok /= Just TokNeq -> do
+      sp <- locSpan <$> next
+      p <- parseValExpr
+      pure (Located (spanJoin sp (locSpan p)) (CondExprExists p))
+    (TokWord "fs.is_file", nextTok) | nextTok /= Just TokEqEq && nextTok /= Just TokNeq -> do
+      sp <- locSpan <$> next
+      p <- parseValExpr
+      pure (Located (spanJoin sp (locSpan p)) (CondExprIsFile p))
+    (TokWord "fs.is_dir", nextTok) | nextTok /= Just TokEqEq && nextTok /= Just TokNeq -> do
+      sp <- locSpan <$> next
+      p <- parseValExpr
+      pure (Located (spanJoin sp (locSpan p)) (CondExprIsDir p))
     _ -> do
       lhs <- parseValExpr
       op <- next

@@ -1,6 +1,8 @@
 -- | Surface AST for @.kl@ scripts prior to static checking and lowering.
 module Kline.Frontend.AST
-  ( StrPart (..)
+  ( VarKind (..)
+  , DefParam (..)
+  , StrPart (..)
   , ValExpr (..)
   , ListExpr (..)
   , ArgExpr (..)
@@ -21,6 +23,16 @@ import System.Posix.Types (Fd, FileMode)
 import Kline.Frontend.Meta (MetaVal)
 import Kline.Frontend.Span (Located, Span)
 import Kline.Types (Cap, CaptureOpts, LandlockRule, LockMode, NsKind, OpenMode, OpenOpts, RlimitKind, SeccompSpec, Sig)
+
+data VarKind = KindScalar | KindList
+  deriving (Eq, Show)
+
+data DefParam = DefParam
+  { dpSpan :: !Span
+  , dpKind :: !VarKind
+  , dpName :: !Text
+  }
+  deriving (Eq, Show)
 
 data StrPart
   = PartLit !Text
@@ -48,6 +60,9 @@ data CondExpr
   = CondExprBlock ![Located Stmt]
   | CondExprEq !(Located ValExpr) !(Located ValExpr)
   | CondExprNeq !(Located ValExpr) !(Located ValExpr)
+  | CondExprExists !(Located ValExpr)
+  | CondExprIsFile !(Located ValExpr)
+  | CondExprIsDir !(Located ValExpr)
   | CondExprNot !(Located CondExpr)
   deriving (Eq, Show)
 
@@ -87,11 +102,13 @@ data Stmt
   = StmtMeta !(Map Text (Located MetaVal))
   | StmtEntry !(Located Text) ![Located Stmt]
   | StmtInclude !(Located Text)
-  | StmtDef !(Located Text) ![Located Stmt]
+  | StmtDef !(Located Text) ![DefParam] ![Located Stmt]
   | StmtLet ![LetBinding]
     -- State combinators
   | StmtCd !(Located ValExpr)
   | StmtUmask !FileMode
+  | StmtFsMkdir !(Located ValExpr) !FileMode
+  | StmtFsWrite !(Located ValExpr) !(Located ValExpr) !FileMode !Bool
   | StmtEnvSet !Text !(Located ValExpr)
   | StmtEnvUnset !Text
   | StmtEnvClear ![Text]

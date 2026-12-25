@@ -39,7 +39,7 @@ module Kline.Backend.Posix
   , matchGlob
   ) where
 
-import Control.Exception (Exception, IOException, SomeException, catch, finally, throwIO, try)
+import Control.Exception (Exception, IOException, SomeException, catch, finally, onException, throwIO, try)
 import Control.Monad (forM_, void, when)
 import Data.Bits ((.|.))
 import Data.ByteString qualified as BS
@@ -60,14 +60,14 @@ import Foreign.Marshal.Array (withArray)
 import Foreign.Marshal.Utils (withMany)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (peek)
-import System.Directory (doesDirectoryExist, listDirectory)
+import System.Directory (doesDirectoryExist, doesFileExist, doesPathExist, listDirectory)
 import System.Exit (ExitCode (..))
-import System.FilePath (splitDirectories, (</>))
+import System.FilePath (splitDirectories, takeDirectory, (</>))
 import System.IO (SeekMode (AbsoluteSeek), hClose, hFlush, hPutStrLn, stderr, stdout)
-import System.IO.Error (isDoesNotExistError)
-import System.Posix.Directory (changeWorkingDirectory, getWorkingDirectory)
+import System.IO.Error (isAlreadyExistsError, isDoesNotExistError)
+import System.Posix.Directory (changeWorkingDirectory, createDirectory, getWorkingDirectory)
 import System.Posix.Env (clearEnv, getEnv, setEnv, unsetEnv)
-import System.Posix.Files (setFileCreationMask)
+import System.Posix.Files (removeLink, rename, setFileCreationMask)
 import System.Posix.IO
   ( OpenFileFlags (..)
   , OpenMode (..)
@@ -94,7 +94,7 @@ import System.Posix.Process
   , getProcessStatus
   )
 import System.Posix.Signals (sigTERM, signalProcess)
-import System.Posix.Types (CPid (..), Fd (..), ProcessID)
+import System.Posix.Types (CPid (..), Fd (..), FileMode, ProcessID)
 import System.Posix.User (getGroupEntryForName, getUserEntryForName, groupID, userID)
 
 import Kline.Algebra
@@ -721,6 +721,9 @@ evalCond (KT.CondBlock sub) ctx = do
   pure (code == 0)
 evalCond (KT.CondEq (PosixVal a) (PosixVal b)) _  = pure (a == b)
 evalCond (KT.CondNeq (PosixVal a) (PosixVal b)) _ = pure (a /= b)
+evalCond (KT.CondExists (PosixVal p)) _           = doesPathExist (T.unpack p)
+evalCond (KT.CondIsFile (PosixVal p)) _           = doesFileExist (T.unpack p)
+evalCond (KT.CondIsDir (PosixVal p)) _            = doesDirectoryExist (T.unpack p)
 evalCond (KT.CondNot c) ctx = not <$> evalCond c ctx
 
 expandArgs :: [KT.Arg (Val Posix) (ListVal Posix)] -> [String]
@@ -824,6 +827,59 @@ heredocFd targetFd txt = do
         exitImmediately ExitSuccess
       closeFd w
       moveFd targetFd r
+
+mkdirP :: FilePath -> FileMode -> IO ()
+mkdirP rawPath mode =
+  forM_ (pathPrefixes rawPath) $ \d -> do
+    exists <- doesDirectoryExist d
+    when (not exists) $ do
+      eRes <- try @IOException (createDirectory d mode)
+      case eRes of
+        Right () -> pure ()
+        Left err -> do
+          nowDir <- doesDirectoryExist d
+          when (not nowDir) (throwIO err)
+  where
+    pathPrefixes p = case splitDirectories p of
+      []       -> []
+      ("/" : segs) -> go "/" segs
+      ("." : segs) -> go "." segs
+      (s : segs)   -> s : go s segs
+
+    go _ [] = []
+    go acc (s : ss) =
+      let next = if acc == "/" then "/" <> s else acc </> s
+      in next : go next ss
+
+writeFilePosix :: FilePath -> Text -> FileMode -> Bool -> IO ()
+writeFilePosix path content mode atomic = do
+  let bytes = TE.encodeUtf8 content
+  if not atomic
+    then do
+      fd <- openFd path WriteOnly defaultFileFlags { creat = Just mode, trunc = True }
+      h <- fdToHandle fd
+      BS.hPut h bytes `finally` ignoreIO (hClose h)
+    else do
+      let dir = takeDirectory path
+      myPid <- getProcessID
+      (tmpPath, fd) <- openUniqueTemp dir myPid (0 :: Int)
+      (do
+          h <- fdToHandle fd
+          BS.hPut h bytes `finally` ignoreIO (hClose h)
+          rename tmpPath path)
+        `onException` ignoreIO (removeLink tmpPath)
+  where
+    openUniqueTemp dir myPid n
+      | n > 1024 = ioError (userError ("fs.write: failed to allocate temp file in " <> dir))
+      | otherwise = do
+          let cand = dir </> (".kline-write-" <> show myPid <> "-" <> show n)
+          eFd <- try @IOException $
+            openFd cand WriteOnly defaultFileFlags { creat = Just mode, exclusive = True }
+          case eFd of
+            Right fd -> pure (cand, fd)
+            Left err
+              | isAlreadyExistsError err -> openUniqueTemp dir myPid (n + 1)
+              | otherwise                -> throwIO err
 
 checkC :: String -> IO CInt -> IO ()
 checkC label act = do
@@ -1013,6 +1069,14 @@ instance KlineOpen Posix where
 
   kUmask mode (Posix k) = Posix $ \ctx -> do
     void (setFileCreationMask mode)
+    k ctx
+
+  kFsMkdir (PosixVal path) mode (Posix k) = Posix $ \ctx -> do
+    mkdirP (T.unpack path) mode
+    k ctx
+
+  kFsWrite (PosixVal path) (PosixVal content) mode atomic (Posix k) = Posix $ \ctx -> do
+    writeFilePosix (T.unpack path) content mode atomic
     k ctx
 
   kEnvSet name (PosixVal val) (Posix k) = Posix $ \ctx -> do

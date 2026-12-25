@@ -313,6 +313,9 @@ data Cond r val
   = CondBlock r
   | CondEq val val
   | CondNeq val val
+  | CondExists val
+  | CondIsFile val
+  | CondIsDir val
   | CondNot (Cond r val)
   deriving (Eq, Show)
 

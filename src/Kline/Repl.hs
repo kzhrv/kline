@@ -46,7 +46,7 @@ import Control.Exception (IOException, bracket, finally, try)
 import Control.Monad (forM_, unless, void, when)
 import Data.Char (isSpace)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
-import Data.List (sortOn)
+import Data.List (nub, sortOn)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
@@ -71,10 +71,11 @@ import System.Posix.Env (setEnv, unsetEnv)
 import System.Posix.Files (setFileCreationMask)
 import System.Posix.Process (getProcessID)
 import System.Posix.Signals (sigTERM, signalProcessGroup)
-import System.Posix.Types (ProcessID)
+import System.Posix.Types (Fd (..), ProcessID)
 
 import Kline.Algebra (KlineOpen (..), KlineTerm (..), lit, litList)
-import Kline.Backend.Plan (Plan, renderPlan)
+import Kline.Backend.Plan (Plan, planSha256, renderPlan)
+import Kline.Backend.Verify (diffVerifySummaries, renderCapDelta, renderVerifySummary, verifyReport)
 import Kline.Backend.Posix
   ( AuditEvent (..)
   , AuditSession
@@ -107,6 +108,7 @@ import Kline.Frontend.Check
   , CheckedScalarRhs (..)
   , CheckedTerm (..)
   , CheckedVal (..)
+  , DefBinding (..)
   , SecState (..)
   , VarKind (..)
   , checkClosed
@@ -116,6 +118,7 @@ import Kline.Frontend.Check
   , initialEnv
   , initialFdState
   , initialSecState
+  , registerDef
   , secStateAfterOpens
   , selectEntry
   )
@@ -124,6 +127,7 @@ import Kline.Frontend.Lower
   , emptyLowerEnv
   , lowerListRhs
   , lowerScalarRhs
+  , lowerScript
   , lowerVal
   , lowerWithPrefix
   , putList
@@ -220,7 +224,7 @@ data JobEntry = JobEntry
 data ReplState = ReplState
   { rsHostEnv       :: !(Map Text ReplBinding)
   , rsHostBindOrder :: ![Text]
-  , rsHostDefs      :: !(Map Text [Located Stmt])
+  , rsHostDefs      :: !(Map Text DefBinding)
   , rsHostMeta      :: !Meta
   , rsLoadedModule  :: !(Maybe (FilePath, CheckedModule))
   , rsScopes        :: ![ScopeFrame]      -- ^ Head = innermost (top) active scope
@@ -417,8 +421,11 @@ extractSetupPrefix ops =
 
 summarizeOpsTags :: SecState -> [CheckedOpen] -> Bool -> [Text]
 summarizeOpsTags sec ops hasScratch =
-  let hasPivot = any (\case OPivotRoot _ -> True; _ -> False) ops
-      hasTmpfs = any (\case OMountTmpfs _ _ -> True; _ -> False) ops
+  let hasPivot   = any (\case OPivotRoot _ -> True; _ -> False) ops
+      hasTmpfs   = any (\case OMountTmpfs _ _ -> True; _ -> False) ops
+      hasMapRoot = any (\case OUnshare nss True -> NsUser `elem` nss; _ -> False) ops
+      lockTags   = nub ["lock:fd" <> T.pack (show n) | OFdLock (Fd n) _ _ <- ops]
+      sealedTags = nub ["sealed:fd" <> T.pack (show n) | OFdHeredoc (Fd n) _ <- ops, n >= 3]
       nsParts =
         ["mnt" | secHasMountNs sec]
           ++ ["pid" | secHasPidNs sec]
@@ -431,6 +438,9 @@ summarizeOpsTags sec ops hasScratch =
        ++ ["sc" | secSeccomped sec]
        ++ ["pivot" | hasPivot]
        ++ nsTag
+       ++ ["map_root" | hasMapRoot]
+       ++ lockTags
+       ++ sealedTags
        ++ ["tmpfs:ephemeral" | hasTmpfs && not hasPivot]
        ++ ["scratch" | hasScratch]
 
@@ -654,6 +664,8 @@ replEvalLine st rawInput =
          then handleStep st (T.strip (T.drop 5 trimmed))
        else if ":plan" `isCmdWord` trimmed
          then handlePlan st (T.strip (T.drop 5 trimmed))
+       else if ":verify" `isCmdWord` trimmed
+         then handleVerify st (T.strip (T.drop 7 trimmed))
        else if ":audit" `isCmdWord` trimmed
          then handleAudit st (T.strip (T.drop 6 trimmed))
        else if ":export" `isCmdWord` trimmed
@@ -2025,6 +2037,41 @@ handlePlan st arg
       let planTxt = renderPlan (composeForRun st (CheckedClosed [] (TExit 0)))
       TIO.putStr planTxt
       pure (ReplContinue st)
+  | "--hash" `isCmdWord` arg = do
+      let rest = T.strip (T.drop 6 arg)
+      if T.null rest
+        then do
+          TIO.putStrLn (planSha256 (composeForRun st (CheckedClosed [] (TExit 0))))
+          pure (ReplContinue st)
+        else case compileReplCmd st rest of
+          Left d -> do
+            TIO.hPutStrLn stderr (formatDiag d)
+            pure (ReplContinue (setLastRc 100 st))
+          Right cmd -> do
+            TIO.putStrLn (planSha256 (composeForRun st cmd))
+            pure (ReplContinue st)
+  | "--diff" `isCmdWord` arg =
+      case splitReplArgs (T.strip (T.drop 6 arg)) of
+        [e1, e2] -> case rsLoadedModule st of
+          Nothing -> do
+            TIO.hPutStrLn stderr "kline: :plan --diff requires a loaded module (:load <file.kl>)"
+            pure (ReplContinue (setLastRc 1 st))
+          Just (_, cm) -> case (selectEntry (Just e1) cm, selectEntry (Just e2) cm) of
+            (Left err, _) -> TIO.hPutStrLn stderr ("kline: " <> err) >> pure (ReplContinue (setLastRc 100 st))
+            (_, Left err) -> TIO.hPutStrLn stderr ("kline: " <> err) >> pure (ReplContinue (setLastRc 100 st))
+            (Right c1, Right c2) ->
+              case (verifyReport (lowerScript c1), verifyReport (lowerScript c2)) of
+                (Left errs, _) -> mapM_ (\e -> TIO.hPutStrLn stderr ("kline: " <> e)) errs >> pure (ReplContinue (setLastRc 100 st))
+                (_, Left errs) -> mapM_ (\e -> TIO.hPutStrLn stderr ("kline: " <> e)) errs >> pure (ReplContinue (setLastRc 100 st))
+                (Right s1, Right s2) -> do
+                  let deltas = diffVerifySummaries s1 s2
+                  if null deltas
+                    then TIO.putStrLn "no capability changes"
+                    else mapM_ (TIO.putStrLn . renderCapDelta) deltas
+                  pure (ReplContinue (setLastRc 0 st))
+        _ -> do
+          TIO.hPutStrLn stderr "kline: usage: :plan --diff <entry1> <entry2>"
+          pure (ReplContinue (setLastRc 2 st))
   | otherwise =
       case compileReplCmd st arg of
         Left d -> do
@@ -2033,6 +2080,24 @@ handlePlan st arg
         Right cmd -> do
           TIO.putStr (renderPlan (composeForRun st cmd))
           pure (ReplContinue st)
+
+handleVerify :: ReplState -> Text -> IO ReplStepResult
+handleVerify st arg =
+  let eProg =
+        if T.null arg
+          then Right (composeForRun st (CheckedClosed [] (TExit 0)))
+          else composeForRun st <$> compileReplCmd st arg
+  in case eProg of
+       Left d -> do
+         TIO.hPutStrLn stderr (formatDiag d)
+         pure (ReplContinue (setLastRc 100 st))
+       Right prog -> case verifyReport prog of
+         Left errs -> do
+           mapM_ (\e -> TIO.hPutStrLn stderr ("kline: verify: " <> e)) errs
+           pure (ReplContinue (setLastRc 100 st))
+         Right summary -> do
+           TIO.putStr (renderVerifySummary summary)
+           pure (ReplContinue (setLastRc 0 st))
 
 handleAudit :: ReplState -> Text -> IO ReplStepResult
 handleAudit st arg
@@ -2129,9 +2194,14 @@ handleKlineInput st rawInput =
     Right (Script stmts) ->
       case stmts of
         [] -> pure (ReplContinue st)
-        [Located _ (StmtDef (Located _ name) body)] -> do
-          TIO.putStrLn ("defined '" <> name <> "'")
-          pure (ReplContinue st { rsHostDefs = Map.insert name body (rsHostDefs st) })
+        [Located _ (StmtDef (Located _ name) params body)] ->
+          case registerDef name params body (hostCheckEnv st) of
+            Left d -> do
+              TIO.hPutStrLn stderr (formatDiag d)
+              pure (ReplContinue (setLastRc 100 st))
+            Right env' -> do
+              TIO.putStrLn ("defined '" <> name <> "'")
+              pure (ReplContinue st { rsHostDefs = ceDefs env' })
         [Located _ (StmtMeta fields)] ->
           pure (ReplContinue st { rsHostMeta = Map.union (fmap locVal fields) (rsHostMeta st) })
         _ | not isBg && all isReversibleStateStmt stmts ->
@@ -2376,7 +2446,9 @@ printReplHelp = mapM_ TIO.putStrLn
   , "    :entries                           List named entries in the loaded module"
   , "    :run [entry] [&]                   Run a loaded module entry under active scopes"
   , "    :step [--ops] [file|entries...]    Interactive audited entry or op-level continuation debugger"
-  , "    :plan [cmd]                        Render exact composed Plan without executing"
+  , "    :plan [--hash] [cmd]               Render composed Plan (or SHA-256) without executing"
+  , "    :plan --diff <entry1> <entry2>     Semantic capability diff between two loaded module entries"
+  , "    :verify [cmd]                      Print static VerifySummary capability manifest"
   , "    :audit <cmd> [&]                   Run under seccomp_unotify and report kernel denials"
   , "    :export [--snapshot|--replay] [f]  Emit self-contained round-trippable .kl script"
   , "    :vars                              List host & scope $scalar/@list bindings"
@@ -2405,10 +2477,13 @@ varsInArg = \case
 
 varsInCond :: CheckedCond -> Set Text
 varsInCond = \case
-  CCondBlock c -> varsInClosed c
-  CCondEq a b  -> Set.union (varsInVal a) (varsInVal b)
-  CCondNeq a b -> Set.union (varsInVal a) (varsInVal b)
-  CCondNot c   -> varsInCond c
+  CCondBlock c  -> varsInClosed c
+  CCondEq a b   -> Set.union (varsInVal a) (varsInVal b)
+  CCondNeq a b  -> Set.union (varsInVal a) (varsInVal b)
+  CCondExists p -> varsInVal p
+  CCondIsFile p -> varsInVal p
+  CCondIsDir p  -> varsInVal p
+  CCondNot c    -> varsInCond c
 
 varsInScalarRhs :: CheckedScalarRhs -> Set Text
 varsInScalarRhs = \case
@@ -2437,6 +2512,8 @@ varsInOpens = fst . foldl step (Set.empty, Set.empty)
       let (used, added) = case op of
             OCd v              -> (varsInVal v, Set.empty)
             OUmask _           -> (Set.empty, Set.empty)
+            OFsMkdir p _       -> (varsInVal p, Set.empty)
+            OFsWrite p v _ _   -> (Set.union (varsInVal p) (varsInVal v), Set.empty)
             OEnvSet _ v        -> (varsInVal v, Set.empty)
             OEnvUnset _        -> (Set.empty, Set.empty)
             OEnvClear _        -> (Set.empty, Set.empty)

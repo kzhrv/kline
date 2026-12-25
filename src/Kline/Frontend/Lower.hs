@@ -88,6 +88,8 @@ lowerOpenSeq env [] k = k env
 lowerOpenSeq env (op : rest) k = case op of
   OCd v            -> cd (lowerVal env v) >> lowerOpenSeq env rest k
   OUmask m         -> umask m >> lowerOpenSeq env rest k
+  OFsMkdir p m     -> fsMkdirMode (lowerVal env p) m >> lowerOpenSeq env rest k
+  OFsWrite p v m a -> fsWriteWith (lowerVal env p) (lowerVal env v) m a >> lowerOpenSeq env rest k
   OEnvSet n v      -> envSet n (lowerVal env v) >> lowerOpenSeq env rest k
   OEnvUnset n      -> envUnset n >> lowerOpenSeq env rest k
   OEnvClear ks     -> envClear ks >> lowerOpenSeq env rest k
@@ -237,10 +239,13 @@ lowerListRhs env = \case
 
 lowerCond :: KlineTerm r => LowerEnv r -> CheckedCond -> Cond r (Val r)
 lowerCond env = \case
-  CCondBlock b -> CondBlock (lowerClosed env b)
-  CCondEq a b  -> CondEq (lowerVal env a) (lowerVal env b)
-  CCondNeq a b -> CondNeq (lowerVal env a) (lowerVal env b)
-  CCondNot c   -> CondNot (lowerCond env c)
+  CCondBlock b  -> CondBlock (lowerClosed env b)
+  CCondEq a b   -> CondEq (lowerVal env a) (lowerVal env b)
+  CCondNeq a b  -> CondNeq (lowerVal env a) (lowerVal env b)
+  CCondExists p -> CondExists (lowerVal env p)
+  CCondIsFile p -> CondIsFile (lowerVal env p)
+  CCondIsDir p  -> CondIsDir (lowerVal env p)
+  CCondNot c    -> CondNot (lowerCond env c)
 
 lowerVal :: KlineOpen r => LowerEnv r -> CheckedVal -> Val r
 lowerVal env = \case

@@ -16,6 +16,10 @@ module Kline.Algebra
     -- * Linear state combinators (1-shot K -> K)
   , cd
   , umask
+  , fsMkdir
+  , fsMkdirMode
+  , fsWrite
+  , fsWriteWith
   , envSet
   , envUnset
   , envClear
@@ -118,6 +122,8 @@ class KlineOpen r where
   -- Linear state transitions
   kCd          :: Val r -> r -> r
   kUmask       :: FileMode -> r -> r
+  kFsMkdir     :: Val r -> FileMode -> r -> r
+  kFsWrite     :: Val r -> Val r -> FileMode -> Bool -> r -> r
   kEnvSet      :: Text -> Val r -> r -> r
   kEnvUnset    :: Text -> r -> r
   kEnvClear    :: [Text] -> r -> r
@@ -219,6 +225,18 @@ cd path = liftOpen (kCd path)
 
 umask :: KlineOpen r => FileMode -> Kline p r ()
 umask mode = liftOpen (kUmask mode)
+
+fsMkdir :: KlineOpen r => Val r -> Kline p r ()
+fsMkdir path = liftOpen (kFsMkdir path 0o755)
+
+fsMkdirMode :: KlineOpen r => Val r -> FileMode -> Kline p r ()
+fsMkdirMode path mode = liftOpen (kFsMkdir path mode)
+
+fsWrite :: KlineOpen r => Val r -> Val r -> Kline p r ()
+fsWrite path content = liftOpen (kFsWrite path content 0o644 False)
+
+fsWriteWith :: KlineOpen r => Val r -> Val r -> FileMode -> Bool -> Kline p r ()
+fsWriteWith path content mode atomic = liftOpen (kFsWrite path content mode atomic)
 
 envSet :: KlineOpen r => Text -> Val r -> Kline p r ()
 envSet k v = liftOpen (kEnvSet k v)

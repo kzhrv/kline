@@ -50,6 +50,7 @@ import Kline.Frontend.Check
   , checkModule
   , checkScript
   , initialEnv
+  , registerDef
   , selectEntry
   )
 import Kline.Frontend.Lower (lowerScript)
@@ -2024,7 +2025,7 @@ testPhase2Repl = do
             , ("FILES", KindList)
             , ("args", KindList)
             ]
-        , ceDefs = Map.singleton "harden-box" []
+        , ceDefs = either (error . show) ceDefs (registerDef "harden-box" [] [] initialEnv)
         }
   sampleMod <- either (error . T.unpack . formatDiag) pure
     (parseScript "<mod>" "entry build { exit 0 }\nentry check { exit 0 }\n" >>= checkModule)
@@ -2927,6 +2928,279 @@ testBatchAKernelHardening = do
   pure (rStaticTests ++ [rPlanSimVerify, rHardenedLive, rAuditDedupNet, rPid1Proc, rPidOrphan, rReplPid])
 
 -- ---------------------------------------------------------------------------
+-- Batch B: In-process fs predicates/mkdir/write, lexically-scoped
+-- parameterized def, CLI verify/diff/hooks, and REPL :verify/diff/badges
+
+testBatchBLanguageAndTooling :: IO [TestResult]
+testBatchBLanguageAndTooling = do
+  p <- getProcessID
+  let tmp      = "/tmp/kline-batch-b-" <> show p
+      klineBin :: String
+      klineBin = "dist-newstyle/build/x86_64-linux/ghc-9.10.3/kline-0.1.0.0/x/kline/build/kline/kline"
+  createDirectoryIfMissing True tmp
+
+  -- 1. Proposal 3: fs.exists/fs.is_file/fs.is_dir, fs.mkdir, fs.write (Sim + Plan + Landlock/RO)
+  let fsSimSrc = T.unlines
+        [ "fs.mkdir /work/sub mode=0700"
+        , "fs.write /work/sub/cfg \"k=v\\n\" mode=0600 atomic=true"
+        , "splice fs.is_dir /work/sub {"
+        , "  env.set DIR_OK yes"
+        , "} else {"
+        , "  env.set DIR_OK no"
+        , "}"
+        , "splice fs.is_file /work/sub/cfg {"
+        , "  env.set FILE_OK yes"
+        , "} else {"
+        , "  env.set FILE_OK no"
+        , "}"
+        , "splice ! fs.exists /work/missing {"
+        , "  env.set MISS_OK yes"
+        , "} else {"
+        , "  env.set MISS_OK no"
+        , "}"
+        , "let { D = env.get DIR_OK; F = env.get FILE_OK; M = env.get MISS_OK }"
+        , "echo \"$D:$F:$M\""
+        ]
+      fsRoSrc = T.unlines
+        [ "ns.unshare user mount map_root=false"
+        , "ns.remount_ro /"
+        , "fs.write /blocked \"x\""
+        , "exit 0"
+        ]
+  rFsSimPlan <- case (parseScript "<fs>" fsSimSrc >>= checkScript, parseScript "<ro>" fsRoSrc >>= checkScript) of
+    (Right cFs, Right cRo) ->
+      let planTxt = renderPlan (lowerScript cFs)
+          rtOk    = either (const False) (const True) (parseScript "<rt>" planTxt >>= checkScript)
+          (rcOk, osOk) = runSim defaultMockOS (lowerScript cFs)
+          (rcRo, _)    = runSim defaultMockOS (lowerScript cRo)
+      in assertEq "Batch B Sim+Plan: fs.mkdir, fs.write (atomic/mode), fs.is_dir/is_file/exists, and RO block"
+           (0, "yes:yes:yes\n", Just "k=v\n", True, True, True, 111)
+           ( rcOk
+           , simStdout osOk
+           , Map.lookup "/work/sub/cfg" (simFiles osOk)
+           , rtOk
+           , "fs.mkdir /work/sub mode=0700" `T.isInfixOf` planTxt
+           , "atomic=true" `T.isInfixOf` planTxt && "fs.is_dir /work/sub" `T.isInfixOf` planTxt
+           , rcRo
+           )
+    other -> pure (Fail "Batch B fs Sim+Plan" (show other))
+
+  -- Live Linux Posix fs.mkdir + fs.write (plain under single-file Landlock + atomic=true) + fs predicates
+  let liveDir   = tmp </> "fs-live"
+      liveSub   = liveDir </> "a" </> "b"
+      plainFile = liveDir </> "plain.txt"
+      atomFile  = liveSub </> "atom.conf"
+      liveFsSrc = T.unlines
+        [ "sec.no_new_privs"
+        , "sec.landlock {"
+        , "  rw " <> T.pack (show liveDir)
+        , "}"
+        , "fs.mkdir " <> T.pack (show liveSub) <> " mode=0700"
+        , "fs.write " <> T.pack (show plainFile) <> " \"hello-plain\" mode=0640"
+        , "fs.write " <> T.pack (show atomFile) <> " \"hello-atomic\" mode=0600 atomic=true"
+        , "if ! fs.is_dir " <> T.pack (show liveSub) <> " { exit 11 }"
+        , "if ! fs.is_file " <> T.pack (show plainFile) <> " { exit 12 }"
+        , "if ! fs.exists " <> T.pack (show atomFile) <> " { exit 13 }"
+        , "if fs.exists " <> T.pack (show (liveDir </> "nope")) <> " { exit 14 }"
+        , "exit 0"
+        ]
+  createDirectoryIfMissing True liveDir
+  rFsPosix <- case parseScript "<fslive>" liveFsSrc >>= checkScript of
+    Left d -> pure (Fail "Batch B live Posix fs parse" (T.unpack (formatDiag d)))
+    Right c -> do
+      rc <- runPosixForeground False [] (lowerScript c)
+      pTxt <- if rc == 0 then readFile plainFile else pure ""
+      aTxt <- if rc == 0 then readFile atomFile else pure ""
+      assertEq "Batch B live Linux Posix: fs.mkdir, fs.write (plain + atomic), and fs.is_dir/is_file/exists under Landlock"
+        (0, "hello-plain", "hello-atomic")
+        (rc, pTxt, aTxt)
+
+  -- 2. Proposal 4: Lexically-scoped acyclic parameterized def (A1 + B1)
+  let defHygieneSrc = T.unlines
+        [ "let { OUT = \"outer\" }"
+        , "def show_out $msg {"
+        , "  let { T = \"$OUT:$msg\" }"
+        , "  echo $T"
+        , "}"
+        , "def swap_echo $b $a {"
+        , "  let { T = \"$b-$a\" }"
+        , "  echo $T"
+        , "}"
+        , "def join_all $pfx @xs {"
+        , "  echo $pfx @xs"
+        , "}"
+        , "let { OUT = \"hijacked\"; b = \"caller_b\"; ITEMS = [x1, x2] }"
+        , "guard { show_out \"hi\" }"
+        , "guard { swap_echo \"first\" $b }"
+        , "guard { swap_echo $b \"last\" }"
+        , "guard { join_all \"L:\" @ITEMS }"
+        , "guard { join_all \"R:\" [y1, y2] }"
+        , "echo \"caller=$OUT\""
+        ]
+  rDefExec <- case parseScript "<defok>" defHygieneSrc >>= checkScript of
+    Left d -> pure (Fail "Batch B parameterized def check" (T.unpack (formatDiag d)))
+    Right c ->
+      let planTxt = renderPlan (lowerScript c)
+          rtOk    = either (const False) (const True) (parseScript "<defrt>" planTxt >>= checkScript)
+          (rc1, os1) = runSim defaultMockOS (lowerScript c)
+          (rc2, os2) = case parseScript "<defrt>" planTxt >>= checkScript of
+            Right c2 -> runSim defaultMockOS (lowerScript c2)
+            Left _   -> (99, defaultMockOS)
+          wantOut = T.unlines
+            [ "outer:hi"
+            , "first-caller_b"
+            , "caller_b-last"
+            , "L: x1 x2"
+            , "R: y1 y2"
+            , "caller=hijacked"
+            ]
+      in assertEq "Batch B parameterized def: lexical capture, anti-shadowing hygiene, @list params & Plan round-trip"
+           (0, wantOut, True, 0, wantOut)
+           (rc1, simStdout os1, rtOk, rc2, simStdout os2)
+
+  -- Parameterized def static rejections (unbound caller var, duplicate param, arity, kind, cycle, phase)
+  let checkFail label src needle =
+        case parseScript "<def-bad>" src >>= checkScript of
+          Left d | needle `T.isInfixOf` formatDiag d -> Pass label
+          Left d  -> Fail label ("wrong diag: " <> T.unpack (formatDiag d))
+          Right _ -> Fail label "expected static error, got Right"
+
+      rDefRejects =
+        [ checkFail "Batch B def: rejects dynamic capture of caller-only variable (lexical scope)"
+            "def greet $who { echo \"$PREFIX:$who\" }\nlet { PREFIX = \"hi\" }\ngreet world\n"
+            "unbound variable '$PREFIX'"
+        , checkFail "Batch B def: rejects duplicate parameter name"
+            "def dup $x $x { echo $x }\ndup a b\n"
+            "duplicate parameter '$x'"
+        , checkFail "Batch B def: rejects wrong argument count"
+            "def pair $a $b { echo $a $b }\npair only_one\n"
+            "expects 2 argument(s), got 1"
+        , checkFail "Batch B def: rejects scalar passed to @list parameter"
+            "def takes_list @xs { echo @xs }\ntakes_list scalar_word\n"
+            "must be a list"
+        , checkFail "Batch B def: rejects list passed to $scalar parameter"
+            "def takes_val $x { echo $x }\ntakes_val [a, b]\n"
+            "must be a scalar"
+        , checkFail "Batch B def: rejects recursive parameterized def cycle"
+            "def a $x { b $x }\ndef b $y { a $y }\na 1\n"
+            "recursive def cycle"
+        , checkFail "Batch B def: rejects terminal parameterized def inside splice"
+            "def run_prog $p { exec $p }\nsplice \"a\" == \"a\" { run_prog true }\nexit 0\n"
+            "cannot appear inside an open prefix"
+        ]
+
+  -- 3. Proposal 5: CLI `verify` (--json), `diff` (--fail-on-widening), `plan`/`run --hooks-dir`, and REPL `:verify`/`:plan --diff`/badges
+  let tightFile = tmp </> "tight.kl"
+      wideFile  = tmp </> "wide.kl"
+  writeFile tightFile $ unlines
+    [ "fd.open 9 rw /tmp/a.lock"
+    , "fd.lock 9 exclusive"
+    , "fd.heredoc 8 \"secret\""
+    , "ns.unshare user net mount uts pid map_root=false"
+    , "ns.tmpfs /mnt"
+    , "ns.bind_ro /usr /mnt/usr"
+    , "ns.proc /mnt/proc"
+    , "ns.pivot_root /mnt"
+    , "sec.cap_drop all"
+    , "sec.no_new_privs"
+    , "sec.landlock { rx /usr; net none; scope signals }"
+    , "sec.seccomp profile=hardened"
+    , "exec make"
+    ]
+  writeFile wideFile $ unlines
+    [ "fd.open 9 rw /tmp/a.lock"
+    , "fd.lock 9 exclusive"
+    , "ns.unshare user mount uts map_root=true"
+    , "ns.tmpfs /mnt"
+    , "ns.bind_rw /usr /mnt/usr"
+    , "ns.pivot_root /mnt"
+    , "sec.cap_drop all keep=[NET_BIND_SERVICE]"
+    , "sec.no_new_privs"
+    , "exec make"
+    ]
+  (ecVerTxt, outVerTxt, _) <- readProcessWithExitCode klineBin ["verify", tightFile] ""
+  (ecVerJson, outVerJson, _) <- readProcessWithExitCode klineBin ["verify", "--json", tightFile] ""
+  (ecJsonParse, outJsonParse, _) <- readProcessWithExitCode "/usr/bin/python3"
+    ["-c", "import json,sys; d=json.loads(sys.stdin.read()); assert d['pivot_root'] and not d['map_root'] and d['locked_fds']==[9] and d['sealed_fds']==[8] and 'pid' in d['namespaces'] and d['bounded']; print('JSON_OK')"]
+    outVerJson
+  (ecDiffWide, outDiffWide, errDiffWide) <- readProcessWithExitCode klineBin ["diff", "--fail-on-widening", tightFile, wideFile] ""
+  (ecDiffNarr, outDiffNarr, _) <- readProcessWithExitCode klineBin ["diff", "--fail-on-widening", wideFile, tightFile] ""
+  (ecDiffSame, outDiffSame, _) <- readProcessWithExitCode klineBin ["diff", "--fail-on-widening", tightFile, tightFile] ""
+  rCliVerifyDiff <- assertEq "Batch B CLI: `kline verify [--json]` and `kline diff --fail-on-widening` gate widenings"
+    (ExitSuccess, True, ExitSuccess, ExitSuccess, True, ExitFailure 1, True, True, ExitSuccess, True, ExitSuccess, True)
+    ( ecVerTxt
+    , "pivot_root: true" `T.isInfixOf` T.pack outVerTxt && "locked=[9] sealed=[8]" `T.isInfixOf` T.pack outVerTxt
+    , ecVerJson
+    , ecJsonParse
+    , "JSON_OK" `T.isInfixOf` T.pack outJsonParse
+    , ecDiffWide
+    , "[WIDENED]" `T.isInfixOf` T.pack outDiffWide
+    , "capability widening detected" `T.isInfixOf` T.pack errDiffWide
+    , ecDiffNarr
+    , "[NARROWED]" `T.isInfixOf` T.pack outDiffNarr
+    , ecDiffSame
+    , "no capability changes" `T.isInfixOf` T.pack outDiffSame
+    )
+
+  -- CLI `--hooks-dir` + `--stage` + `--target` for both `plan` and `run`
+  let hooksDir   = tmp </> "hooks.d"
+      hookScript = tmp </> "stage-body.kl"
+  createDirectoryIfMissing True hooksDir
+  writeFile (hooksDir </> "10-env.kl") "meta { stage = \"env:build\"; targets = [\"demo\"] }\nenv.set HOOK_VAL \"from-hook\"\n"
+  writeFile (hooksDir </> "20-pre.kl") "meta { stage = \"pre:build\"; targets = [\"demo\"] }\necho PRE_OK\n"
+  writeFile hookScript "let { V = env.get HOOK_VAL }\necho \"BODY:$V\"\n"
+  (ecHPlan, outHPlan, _) <- readProcessWithExitCode klineBin ["plan", "--hooks-dir=" <> hooksDir, "--stage=build", "--target=demo", hookScript] ""
+  (ecHRun, outHRun, _) <- readProcessWithExitCode klineBin ["run", "--hooks-dir=" <> hooksDir, "--stage=build", "--target=demo", hookScript] ""
+  rCliHooks <- assertEq "Batch B CLI: `kline plan/run --hooks-dir --stage --target` composes env/pre hooks"
+    (ExitSuccess, True, ExitSuccess, "PRE_OK\nBODY:from-hook\n")
+    (ecHPlan, "env.set HOOK_VAL from-hook" `T.isInfixOf` T.pack outHPlan, ecHRun, outHRun)
+
+  -- REPL `:verify`, `:plan --hash`, `:plan --diff`, and `map_root`/`lock:fd9`/`sealed:fd8` prompt badges
+  let modDiffFile = tmp </> "mod-diff.kl"
+  writeFile modDiffFile $ unlines
+    [ "entry tight {"
+    , "  ns.unshare user net mount map_root=false"
+    , "  sec.no_new_privs"
+    , "  sec.seccomp profile=hardened"
+    , "  exec true"
+    , "}"
+    , "entry loose {"
+    , "  ns.unshare user mount map_root=true"
+    , "  exec true"
+    , "}"
+    ]
+  let replPipeIn = T.unlines
+        [ ":load " <> T.pack modDiffFile
+        , "scope push box { fd.open 9 rw /tmp/a.lock; fd.lock 9 exclusive; fd.heredoc 8 \"tok\"; ns.unshare user mount map_root=true }"
+        , ":verify"
+        , ":plan --hash"
+        , ":plan --diff tight loose"
+        , ":quit"
+        ]
+  (ecReplB, outReplB, errReplB) <- readProcessWithExitCode klineBin ["repl"] (T.unpack replPipeIn)
+  let stBadge0 = initReplState False defaultReplConfig
+  ReplContinue stBadge1 <- replEvalLine stBadge0
+    "scope push pkg { fd.open 9 rw /tmp/a.lock; fd.lock 9 exclusive; fd.heredoc 8 \"tok\"; ns.unshare user mount map_root=true }"
+  let badgeTags = summarizeScopeTags (rsScopes stBadge1)
+      cVerDir   = completePure initialEnv Nothing [] [] [] ":ver" 4
+  cleanupReplState stBadge1
+  rReplB <- assertEq "Batch B REPL: `:verify`, `:plan --hash/--diff`, and map_root/lock:fd9/sealed:fd8 prompt badges"
+    (ExitSuccess, True, True, True, True, True, True, [":verify"])
+    ( ecReplB
+    , "locked=[9] sealed=[8]" `T.isInfixOf` T.pack outReplB
+    , "[WIDENED]" `T.isInfixOf` T.pack outReplB && "- ns:net" `T.isInfixOf` T.pack outReplB
+    , any (\ln -> T.length (T.strip ln) == 64 && T.all (\ch -> ch `elem` ("0123456789abcdef" :: String)) (T.strip ln)) (T.lines (T.pack outReplB))
+    , "map_root" `elem` badgeTags
+    , "lock:fd9" `elem` badgeTags
+    , "sealed:fd8" `elem` badgeTags
+    , crMatches cVerDir
+    )
+  when (ecReplB /= ExitSuccess) (hPutStrLn stderr ("debug replB err: " <> errReplB))
+
+  removeDirectoryRecursive tmp
+  pure ([rFsSimPlan, rFsPosix, rDefExec] ++ rDefRejects ++ [rCliVerifyDiff, rCliHooks, rReplB])
+
+-- ---------------------------------------------------------------------------
 -- Main
 
 main :: IO ()
@@ -2954,6 +3228,7 @@ main = do
     , testStepDebugger
     , testConstraintHardening
     , testBatchAKernelHardening
+    , testBatchBLanguageAndTooling
     ]
   let failures = [ (n, m) | Fail n m <- results ]
       passed   = length [ () | Pass _ <- results ]

@@ -123,8 +123,8 @@ expandStmt stack curFile (Located sp stmt) = case stmt of
 
   StmtEntry name body ->
     wrap1 (StmtEntry name) <$> expandStmts stack curFile body
-  StmtDef name body ->
-    wrap1 (StmtDef name) <$> expandStmts stack curFile body
+  StmtDef name params body ->
+    wrap1 (StmtDef name params) <$> expandStmts stack curFile body
   StmtLet binds ->
     wrap1 StmtLet <$> mapEitherM (expandLetBinding stack curFile) binds
   StmtGuard neg body ->
@@ -163,6 +163,8 @@ expandStmt stack curFile (Located sp stmt) = case stmt of
   StmtMeta _          -> leaf
   StmtCd _            -> leaf
   StmtUmask _         -> leaf
+  StmtFsMkdir _ _     -> leaf
+  StmtFsWrite {}      -> leaf
   StmtEnvSet _ _      -> leaf
   StmtEnvUnset _      -> leaf
   StmtEnvClear _      -> leaf
@@ -235,8 +237,11 @@ expandCond stack curFile (Located sp c) = case c of
     fmap (Located sp . CondExprBlock) <$> expandStmts stack curFile bs
   CondExprNot sub ->
     fmap (Located sp . CondExprNot) <$> expandCond stack curFile sub
-  CondExprEq _ _  -> pure (Right (Located sp c))
-  CondExprNeq _ _ -> pure (Right (Located sp c))
+  CondExprEq _ _     -> pure (Right (Located sp c))
+  CondExprNeq _ _    -> pure (Right (Located sp c))
+  CondExprExists _   -> pure (Right (Located sp c))
+  CondExprIsFile _   -> pure (Right (Located sp c))
+  CondExprIsDir _    -> pure (Right (Located sp c))
 
 expandArm :: Set FilePath -> FilePath -> MatchArm -> IO (Either Diag MatchArm)
 expandArm stack curFile (MatchArm asp pat body) =
