@@ -8,8 +8,9 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, getCurrentDirectory, removeDirectoryRecursive, setCurrentDirectory)
+import System.Environment (getExecutablePath)
 import System.Exit (ExitCode (..), exitWith)
-import System.FilePath ((</>))
+import System.FilePath (takeDirectory, (</>))
 import System.IO (hFlush, hPutStrLn, stderr, stdout)
 import System.Posix.Env (getEnv)
 import System.Posix.Process (ProcessStatus (..), exitImmediately, forkProcess, getProcessID, getProcessStatus)
@@ -120,6 +121,14 @@ import Kline.Repl.LineEdit
 -- Tiny zero-dependency test runner
 
 data TestResult = Pass !String | Fail !String !String
+
+-- | Locate the sibling @kline@ executable inside the active Cabal build dir
+-- regardless of GHC version, host arch, or package version bump.
+findKlineBin :: IO FilePath
+findKlineBin = do
+  exe <- getExecutablePath
+  let pkgBuildDir = iterate takeDirectory exe !! 5
+  pure (pkgBuildDir </> "x" </> "kline" </> "build" </> "kline" </> "kline")
 
 assertEq :: (Eq a, Show a) => String -> a -> a -> IO TestResult
 assertEq name expected actual
@@ -1923,7 +1932,7 @@ testPipeSugarAndRepl = do
     )
 
   -- 7. Live `kline` CLI: `kline check -` (stdin pipe!) and `kline repl` with `:audit` (seccomp_unotify!)
-  let klineBin = "dist-newstyle/build/x86_64-linux/ghc-9.10.3/kline-0.1.0.0/x/kline/build/kline/kline"
+  klineBin <- findKlineBin
   (ecChk, outChk, _) <- readProcessWithExitCode klineBin ["check", "-"] "printf hi | cat\n"
   let replScript = unlines
         [ "scope push aud { sec.no_new_privs; sec.seccomp profile=hardened }"
@@ -2124,8 +2133,8 @@ testPhase2Repl = do
         (audSt1, fgSt, audSt2, hitIoUring, mLeftover)
 
   -- 6. Live `kline repl` CLI: background `:audit <cmd> &`, `jobs`, `fg %1`, and capture of io_uring_setup!
-  let klineBin = "dist-newstyle/build/x86_64-linux/ghc-9.10.3/kline-0.1.0.0/x/kline/build/kline/kline"
-      bgReplScript = unlines
+  klineBin <- findKlineBin
+  let bgReplScript = unlines
         [ "scope push aud { sec.no_new_privs; sec.seccomp profile=hardened }"
         , ":audit /usr/bin/python3 -c 'import ctypes, time; time.sleep(0.15); ctypes.CDLL(None).syscall(425, 1, 0)' &"
         , "jobs"
@@ -2190,8 +2199,8 @@ testPhase2Repl = do
 testStepDebugger :: IO [TestResult]
 testStepDebugger = do
   p <- getProcessID
+  klineBin <- findKlineBin
   let tmp      = "/tmp/kline-step-" <> show p
-      klineBin = "dist-newstyle/build/x86_64-linux/ghc-9.10.3/kline-0.1.0.0/x/kline/build/kline/kline"
   createDirectoryIfMissing True tmp
 
   -- 1. Declaration-order cmEntryOrder, meta.steps resolution, and CLI `kline entries`
@@ -2424,8 +2433,8 @@ testStepDebugger = do
 testConstraintHardening :: IO [TestResult]
 testConstraintHardening = do
   p <- getProcessID
+  klineBin <- findKlineBin
   let tmp      = "/tmp/kline-constraints-" <> show p
-      klineBin = "dist-newstyle/build/x86_64-linux/ghc-9.10.3/kline-0.1.0.0/x/kline/build/kline/kline"
   createDirectoryIfMissing True tmp
 
   -- 1. Static FD-liveness & protected-FD typestate in Check.hs
@@ -2698,9 +2707,8 @@ testConstraintHardening = do
 testBatchAKernelHardening :: IO [TestResult]
 testBatchAKernelHardening = do
   p <- getProcessID
+  klineBin <- findKlineBin
   let tmp      = "/tmp/kline-batch-a-" <> show p
-      klineBin :: String
-      klineBin = "dist-newstyle/build/x86_64-linux/ghc-9.10.3/kline-0.1.0.0/x/kline/build/kline/kline"
   createDirectoryIfMissing True tmp
 
   -- 1. Static typestate for ns.proc + post-seccomp ns.unshare + Plan/Sim/Verify parity
@@ -2935,9 +2943,8 @@ testBatchAKernelHardening = do
 testBatchBLanguageAndTooling :: IO [TestResult]
 testBatchBLanguageAndTooling = do
   p <- getProcessID
+  klineBin <- findKlineBin
   let tmp      = "/tmp/kline-batch-b-" <> show p
-      klineBin :: String
-      klineBin = "dist-newstyle/build/x86_64-linux/ghc-9.10.3/kline-0.1.0.0/x/kline/build/kline/kline"
   createDirectoryIfMissing True tmp
 
   -- 1. Proposal 3: fs.exists/fs.is_file/fs.is_dir, fs.mkdir, fs.write (Sim + Plan + Landlock/RO)
@@ -3207,9 +3214,8 @@ testBatchBLanguageAndTooling = do
 testBatchCVerification :: IO [TestResult]
 testBatchCVerification = do
   p <- getProcessID
+  klineBin <- findKlineBin
   let tmp      = "/tmp/kline-batch-c-" <> show p
-      klineBin :: String
-      klineBin = "dist-newstyle/build/x86_64-linux/ghc-9.10.3/kline-0.1.0.0/x/kline/build/kline/kline"
   createDirectoryIfMissing True tmp
 
   -- 1. Declarative seccomp composition: live Linux EPERM + seccomp_unotify audit on opt-in syscall (pkey_alloc=330)

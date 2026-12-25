@@ -1,6 +1,6 @@
 cabal-version:      3.4
 name:               kline
-version:            0.1.0.0
+version:            0.2.0.0
 synopsis:           Continuation-passing process orchestration shell inspired by execline
 description:
   kline models process-setup scripting directly as the delimited continuation
