@@ -207,11 +207,14 @@ completeClause env mMod jobIds pathExecs fsEntries tokStart curTok priorWords
   | priorWords == [":plan", "--diff"] || (length priorWords == 3 && take 2 priorWords == [":plan", "--diff"]) =
       mk True (filter (curTok `T.isPrefixOf`) entryNames)
 
-  -- 6. `sec.seccomp profile=...`
+  -- 6. `sec.seccomp profile=... [deny=[...]]`
   | priorWords == ["sec.seccomp"] =
-      let cands = ["profile=hardened", "profile=no-ptrace", "profile=no-io-uring", "file="]
+      let cands = ["deny=[", "file=", "profile=hardened", "profile=no-io-uring", "profile=no-ptrace"]
           hits  = filter (curTok `T.isPrefixOf`) cands
-      in mk (hits /= ["file="]) hits
+      in mk (hits /= ["file="] && hits /= ["deny=["]) hits
+  | ["sec.seccomp", p] <- priorWords, "profile=" `T.isPrefixOf` p =
+      let hits = filter (curTok `T.isPrefixOf`) ["deny=["]
+      in mk False hits
 
   -- 7. `ns.unshare <ns...>`
   | ("ns.unshare" : _) <- priorWords =
@@ -502,6 +505,7 @@ isDefiniteLexOrKindDiag msg =
     , "unknown escape sequence"
     , "bare '$' inside double-quoted string"
     , "unknown seccomp profile"
+    , "unknown seccomp syscall"
     , "unknown namespace"
     , "unknown Linux capability"
     , "unknown rlimit resource"

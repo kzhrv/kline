@@ -16,6 +16,7 @@ import System.Posix.Process (ProcessStatus (..), exitImmediately, forkProcess, g
 import System.Process (readProcessWithExitCode)
 
 import System.Posix.Types (Fd (..))
+import Props (PropOutcome (..), runPropertySuite)
 import Kline
 import Kline.Backend.Plan (planSha256, renderModulePlan, renderPlan, sha256Hex)
 import Kline.Backend.Posix
@@ -3201,6 +3202,100 @@ testBatchBLanguageAndTooling = do
   pure ([rFsSimPlan, rFsPosix, rDefExec] ++ rDefRejects ++ [rCliVerifyDiff, rCliHooks, rReplB])
 
 -- ---------------------------------------------------------------------------
+-- Batch C: Declarative seccomp deny=[...] composition + 600-program property/fuzz suite
+
+testBatchCVerification :: IO [TestResult]
+testBatchCVerification = do
+  p <- getProcessID
+  let tmp      = "/tmp/kline-batch-c-" <> show p
+      klineBin :: String
+      klineBin = "dist-newstyle/build/x86_64-linux/ghc-9.10.3/kline-0.1.0.0/x/kline/build/kline/kline"
+  createDirectoryIfMissing True tmp
+
+  -- 1. Declarative seccomp composition: live Linux EPERM + seccomp_unotify audit on opt-in syscall (pkey_alloc=330)
+  let pkeyProbePy = T.pack $ unlines
+        [ "import ctypes, errno, sys"
+        , "libc = ctypes.CDLL(None, use_errno=True)"
+        , "# x86_64 __NR_pkey_alloc = 330, __NR_keyctl = 250"
+        , "ctypes.set_errno(0)"
+        , "rc1 = libc.syscall(ctypes.c_long(330), ctypes.c_long(0), ctypes.c_long(0))"
+        , "e1 = ctypes.get_errno()"
+        , "ctypes.set_errno(0)"
+        , "rc2 = libc.syscall(ctypes.c_long(250), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0))"
+        , "e2 = ctypes.get_errno()"
+        , "sys.exit(0 if (rc1 == -1 and e1 == errno.EPERM and rc2 == -1 and e2 == errno.EPERM) else 45)"
+        ]
+      composedSrc = T.unlines
+        [ "sec.no_new_privs"
+        , "sec.seccomp profile=hardened deny=[clone3, pkey_alloc]"
+        , "exec /usr/bin/python3 -c " <> T.pack (show (T.unpack pkeyProbePy))
+        ]
+      standaloneProbePy = T.pack $ unlines
+        [ "import ctypes, errno, sys"
+        , "libc = ctypes.CDLL(None, use_errno=True)"
+        , "ctypes.set_errno(0)"
+        , "rc = libc.syscall(ctypes.c_long(330), ctypes.c_long(0), ctypes.c_long(0))"
+        , "sys.exit(0 if (rc == -1 and ctypes.get_errno() == errno.EPERM) else 46)"
+        ]
+      standaloneSrc = T.unlines
+        [ "sec.no_new_privs"
+        , "sec.seccomp deny=[pkey_alloc, bpf]"
+        , "exec /usr/bin/python3 -c " <> T.pack (show (T.unpack standaloneProbePy))
+        ]
+  rSeccompLive <- case (parseScript "<comp>" composedSrc >>= checkScript, parseScript "<stand>" standaloneSrc >>= checkScript) of
+    (Right cComp, Right cStand) -> do
+      let planComp  = renderPlan (lowerScript cComp)
+          planStand = renderPlan (lowerScript cStand)
+          rtComp    = either (const False) (const True) (parseScript "<rc>" planComp >>= checkScript)
+          rtStand   = either (const False) (const True) (parseScript "<rs>" planStand >>= checkScript)
+      rcCompDirect <- runPosixForeground False [] (lowerScript cComp)
+      (rcCompAud, evsComp) <- runPosixAudited [] (lowerScript cComp)
+      rcStandDirect <- runPosixForeground False [] (lowerScript cStand)
+      (rcStandAud, evsStand) <- runPosixAudited [] (lowerScript cStand)
+      let hasEv name evs = any (\case AuditSeccomp s _ _ -> s == name; _ -> False) evs
+      assertEq "Batch C live Linux: composed & standalone `sec.seccomp deny=[...]` enforce EPERM, audit by name, and round-trip"
+        (True, True, True, True, 0, 0, True, True, 0, 0, True)
+        ( "profile=hardened deny=[clone3, pkey_alloc]" `T.isInfixOf` planComp
+        , "deny=[pkey_alloc, bpf]" `T.isInfixOf` planStand
+        , rtComp
+        , rtStand
+        , rcCompDirect
+        , rcCompAud
+        , hasEv "pkey_alloc" evsComp
+        , hasEv "keyctl" evsComp
+        , rcStandDirect
+        , rcStandAud
+        , hasEv "pkey_alloc" evsStand
+        )
+    other -> pure (Fail "Batch C declarative seccomp parse" (show other))
+
+  -- 2. Static rejection of unknown syscall + per-syscall CLI `kline diff --fail-on-widening`
+  let rUnknownSyscall = case parseScript "<unk>" "sec.no_new_privs\nsec.seccomp deny=[ptraec]\nexit 0\n" >>= checkScript of
+        Left d | "unknown seccomp syscall 'ptraec'" `T.isInfixOf` formatDiag d ->
+          Pass "Batch C: rejects unknown syscall name in `sec.seccomp deny=[...]` statically"
+        other -> Fail "Batch C unknown syscall" (show other)
+
+      baseF  = tmp </> "sc-base.kl"
+      extraF = tmp </> "sc-extra.kl"
+  writeFile baseF  "sec.no_new_privs\nsec.seccomp profile=hardened\nexec make\n"
+  writeFile extraF "sec.no_new_privs\nsec.seccomp profile=hardened deny=[clone3, pkey_alloc]\nexec make\n"
+  (ecAdd, outAdd, _) <- readProcessWithExitCode klineBin ["diff", "--fail-on-widening", baseF, extraF] ""
+  (ecRem, outRem, _) <- readProcessWithExitCode klineBin ["diff", "--fail-on-widening", extraF, baseF] ""
+  rPerSyscallDiff <- assertEq "Batch C: per-syscall `kline diff` marks added deny as [NARROWED] and removed deny as [WIDENED]"
+    (ExitSuccess, True, ExitFailure 1, True)
+    ( ecAdd
+    , "[NARROWED] + seccomp deny:pkey_alloc" `T.isInfixOf` T.pack outAdd
+    , ecRem
+    , "[WIDENED]  - seccomp deny:pkey_alloc" `T.isInfixOf` T.pack outRem
+    )
+
+  -- 3. Deterministic 600-program randomized property/fuzz suite (Plan, Check==Verify, total Sim, diff monotonicity, REPL :export)
+  let propResults = map (\case PropPass nm -> Pass nm; PropFail nm m -> Fail nm m) runPropertySuite
+
+  removeDirectoryRecursive tmp
+  pure ([rSeccompLive, rUnknownSyscall, rPerSyscallDiff] ++ propResults)
+
+-- ---------------------------------------------------------------------------
 -- Main
 
 main :: IO ()
@@ -3229,6 +3324,7 @@ main = do
     , testConstraintHardening
     , testBatchAKernelHardening
     , testBatchBLanguageAndTooling
+    , testBatchCVerification
     ]
   let failures = [ (n, m) | Fail n m <- results ]
       passed   = length [ () | Pass _ <- results ]

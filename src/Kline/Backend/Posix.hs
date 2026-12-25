@@ -179,11 +179,11 @@ foreign import ccall unsafe "kline_mount_remount_ro"
 foreign import ccall unsafe "kline_mount_proc"
   c_mount_proc :: CString -> IO CInt
 
-foreign import ccall unsafe "kline_seccomp_profile"
-  c_seccomp_profile :: CInt -> IO CInt
+foreign import ccall unsafe "kline_seccomp_apply"
+  c_seccomp_apply :: CInt -> Ptr CString -> CInt -> IO CInt
 
-foreign import ccall unsafe "kline_seccomp_profile_unotify"
-  c_seccomp_profile_unotify :: CInt -> CInt -> IO CInt
+foreign import ccall unsafe "kline_seccomp_apply_unotify"
+  c_seccomp_apply_unotify :: CInt -> Ptr CString -> CInt -> CInt -> IO CInt
 
 foreign import ccall unsafe "kline_relocate_high_cloexec"
   c_relocate_high_cloexec :: CInt -> IO CInt
@@ -1202,29 +1202,37 @@ instance KlineOpen Posix where
     k ctx { posixKeptCaps = keep }
 
   kSeccomp spec (Posix k) = Posix $ \ctx -> do
-    ctx' <- case (spec, posixAuditSockFd ctx) of
-      (KT.SeccompByProfile prof, Just (Fd sockFd)) -> do
-        let pidC     = KT.seccompProfileToCInt prof
-            auditNet = if posixOfflineNet ctx then 1 else 0
-        nfd <- c_seccomp_profile_unotify pidC auditNet
-        if nfd >= 0
-          then do
-            void (c_send_fd sockFd nfd)
-            ignoreIO (closeFd (Fd nfd))
-            ignoreIO (closeFd (Fd sockFd))
-            pure ctx { posixAuditSockFd = Nothing }
-          else do
-            e <- getErrno
-            if e == eINVAL || e == eNOSYS
-              then do
-                ignoreIO (closeFd (Fd sockFd))
-                checkC "sec.seccomp" (c_seccomp_profile pidC)
-                pure ctx { posixAuditSockFd = Nothing }
-              else throwIO (errnoToIOError "sec.seccomp" e Nothing Nothing)
-      (KT.SeccompByProfile prof, Nothing) -> do
-        checkC "sec.seccomp" (c_seccomp_profile (KT.seccompProfileToCInt prof))
-        pure ctx
-      (KT.SeccompByFile (PosixVal path), _) -> do
+    let applyDecl pidC denyNames =
+          withMany withCString (map T.unpack denyNames) $ \cNames ->
+            withArray cNames $ \arrPtr ->
+              let nC = fromIntegral (length denyNames)
+              in case posixAuditSockFd ctx of
+                   Just (Fd sockFd) -> do
+                     let auditNet = if posixOfflineNet ctx then 1 else 0
+                     nfd <- c_seccomp_apply_unotify pidC arrPtr nC auditNet
+                     if nfd >= 0
+                       then do
+                         void (c_send_fd sockFd nfd)
+                         ignoreIO (closeFd (Fd nfd))
+                         ignoreIO (closeFd (Fd sockFd))
+                         pure ctx { posixAuditSockFd = Nothing }
+                       else do
+                         e <- getErrno
+                         if e == eINVAL || e == eNOSYS
+                           then do
+                             ignoreIO (closeFd (Fd sockFd))
+                             checkC "sec.seccomp" (c_seccomp_apply pidC arrPtr nC)
+                             pure ctx { posixAuditSockFd = Nothing }
+                           else throwIO (errnoToIOError "sec.seccomp" e Nothing Nothing)
+                   Nothing -> do
+                     checkC "sec.seccomp" (c_seccomp_apply pidC arrPtr nC)
+                     pure ctx
+    ctx' <- case spec of
+      KT.SeccompByProfile prof ->
+        applyDecl (KT.seccompProfileToCInt prof) []
+      KT.SeccompComposed mProf denyNames ->
+        applyDecl (maybe 0 KT.seccompProfileToCInt mProf) denyNames
+      KT.SeccompByFile (PosixVal path) -> do
         withCString (T.unpack path) (checkC "sec.seccomp" . c_seccomp_file)
         pure ctx
     k ctx'

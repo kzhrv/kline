@@ -219,7 +219,7 @@ renderVal (PlanVal pv) = case pv of
   PVLit t  -> renderLit t
   PVVar nm -> "$" <> nm
   PVConcat parts ->
-    case flattenParts parts of
+    case coalesceLits (flattenParts parts) of
       []        -> "''"
       [PVLit t] -> renderLit t
       [PVVar v] -> "$" <> v
@@ -229,6 +229,11 @@ renderVal (PlanVal pv) = case pv of
       PVConcat xs -> flattenParts xs
       PVLit ""    -> []
       x           -> [x]
+
+    coalesceLits = \case
+      PVLit a : PVLit b : rest -> coalesceLits (PVLit (a <> b) : rest)
+      x : xs                   -> x : coalesceLits xs
+      []                       -> []
 
     renderInterpPart = \case
       PVLit t    -> escapeDoubleLit t
@@ -413,8 +418,11 @@ instance KlineOpen Plan where
 
   kSeccomp spec (Plan k) =
     let sTxt = case spec of
-          SeccompByProfile p  -> "profile=" <> seccompProfileName p
-          SeccompByFile fp    -> "file=" <> renderVal fp
+          SeccompByProfile p         -> "profile=" <> seccompProfileName p
+          SeccompByFile fp           -> "file=" <> renderVal fp
+          SeccompComposed (Just p) [] -> "profile=" <> seccompProfileName p
+          SeccompComposed (Just p) ds -> "profile=" <> seccompProfileName p <> " deny=[" <> T.intercalate ", " ds <> "]"
+          SeccompComposed Nothing ds  -> "deny=[" <> T.intercalate ", " ds <> "]"
     in Plan ((("sec.seccomp " <> sTxt) :) <$> k)
 
   kUnshare nss mapRoot (Plan k) =

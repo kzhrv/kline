@@ -7,6 +7,7 @@ import Control.Monad (ap, liftM)
 import Data.Char (isDigit, isOctDigit)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Word (Word64)
@@ -777,19 +778,51 @@ parseCapLit = do
 parseSeccomp :: P (Located Stmt)
 parseSeccomp = do
   sp <- locSpan <$> next
-  Located ksp kw <- expectWord "'profile' or 'file'"
-  _ <- expect TokEq "'='"
-  spec <- case kw of
-    "profile" -> do
-      Located psp pw <- expectWord "seccomp profile (hardened|no-ptrace|no-io-uring)"
-      case pw of
-        "hardened"    -> pure (SeccompByProfile SeccompHardened)
-        "no-ptrace"   -> pure (SeccompByProfile SeccompNoPtrace)
-        "no-io-uring" -> pure (SeccompByProfile SeccompNoIoUring)
-        _             -> failAt psp ("unknown seccomp profile '" <> pw <> "' (expected hardened|no-ptrace|no-io-uring)")
-    "file" -> SeccompByFile <$> parseValExpr
-    _      -> failAt ksp ("expected 'profile=' or 'file=' after 'sec.seccomp', got '" <> kw <> "'")
-  pure (Located sp (StmtSeccomp spec))
+  t0 <- peek
+  case locVal t0 of
+    TokWord "file" -> do
+      _ <- next
+      _ <- expect TokEq "'='"
+      fp <- parseValExpr
+      pure (Located sp (StmtSeccomp (SeccompByFile fp)))
+    _ -> do
+      (mProf, denies) <- parseSeccompAttrs Nothing []
+      spec <- case (mProf, denies) of
+        (Nothing, []) ->
+          failAt sp "expected 'profile=', 'deny=[...]', or 'file=' after 'sec.seccomp'"
+        (Just p, []) ->
+          pure (SeccompByProfile p)
+        (mp, ds) ->
+          pure (SeccompComposed mp ds)
+      pure (Located sp (StmtSeccomp spec))
+  where
+    parseSeccompAttrs mProf denies = do
+      t <- peek
+      case locVal t of
+        TokWord "profile" -> do
+          _ <- next
+          _ <- expect TokEq "'='"
+          Located psp pw <- expectWord "seccomp profile (hardened|no-ptrace|no-io-uring)"
+          p <- case pw of
+            "hardened"    -> pure SeccompHardened
+            "no-ptrace"   -> pure SeccompNoPtrace
+            "no-io-uring" -> pure SeccompNoIoUring
+            _             -> failAt psp ("unknown seccomp profile '" <> pw <> "' (expected hardened|no-ptrace|no-io-uring)")
+          parseSeccompAttrs (Just p) denies
+        TokWord "deny" -> do
+          _ <- next
+          _ <- expect TokEq "'='"
+          _ <- expect TokLBrack "'['"
+          ds <- parseBracketItems parseSyscallName
+          _ <- expect TokRBrack "']'"
+          parseSeccompAttrs mProf (denies ++ ds)
+        _ -> pure (mProf, denies)
+
+    parseSyscallName = do
+      Located nsp nw <- expectWord "Linux syscall name (e.g. clone3, ptrace)"
+      if Set.member nw knownSeccompSyscalls
+        then pure nw
+        else failAt nsp ("unknown seccomp syscall '" <> nw <> "'")
 
 parseUnshare :: P (Located Stmt)
 parseUnshare = do

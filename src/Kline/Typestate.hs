@@ -386,15 +386,25 @@ checkStepSeccomp :: SeccompSpec a -> SecState -> Either Text SecState
 checkStepSeccomp spec sec
   | not (secNoNewPrivs sec) =
       Left "typestate error: 'sec.seccomp' requires 'sec.no_new_privs' first"
-  | otherwise =
-      let isHardened = case spec of
-            SeccompByProfile SeccompHardened -> True
-            _                                -> False
-      in Right sec
-           { secSeccomped      = True
-           , secMountBlocked   = secMountBlocked sec || isHardened
-           , secUnshareBlocked = secUnshareBlocked sec || isHardened
-           }
+  | otherwise = do
+      case spec of
+        SeccompComposed Nothing [] ->
+          Left "'sec.seccomp' requires a profile or at least one denied syscall in 'deny=[...]'"
+        SeccompComposed _ ds ->
+          case filter (\s -> not (Set.member s knownSeccompSyscalls)) ds of
+            (bad : _) -> Left ("unknown seccomp syscall '" <> bad <> "'")
+            []        -> Right ()
+        _ -> Right ()
+      let denied = maybe Set.empty id (seccompDeniedSyscalls spec)
+          blocksMount =
+            any (`Set.member` denied) ["mount", "pivot_root", "open_tree", "move_mount"]
+          blocksUnshare =
+            any (`Set.member` denied) ["unshare", "setns"]
+      Right sec
+        { secSeccomped      = True
+        , secMountBlocked   = secMountBlocked sec || blocksMount
+        , secUnshareBlocked = secUnshareBlocked sec || blocksUnshare
+        }
 
 checkStepUnshare :: [NsKind] -> SecState -> Either Text SecState
 checkStepUnshare nss sec

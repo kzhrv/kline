@@ -621,6 +621,17 @@ diffVerifySummaries old new =
           in [ CapDelta CapWidened  ("+ cap:" <> capName c) | c <- Set.toAscList (Set.difference newCaps oldCaps) ]
                ++ [ CapDelta CapNarrowed ("- cap:" <> capName c) | c <- Set.toAscList (Set.difference oldCaps newCaps) ]
 
+      -- Per-syscall seccomp policy diff when both sides use declarative seccomp
+      resolveSeccompSet specs =
+        case traverse seccompDeniedSyscalls specs of
+          Just sets | not (null sets) -> Just (Set.unions sets)
+          _                           -> Nothing
+      scDeltas = case (resolveSeccompSet (vsSeccompSpecs old), resolveSeccompSet (vsSeccompSpecs new)) of
+        (Just oSc, Just nSc) | secSeccomped oSec && secSeccomped nSec ->
+          [ CapDelta CapWidened  ("- seccomp deny:" <> s) | s <- Set.toAscList (Set.difference oSc nSc) ]
+            ++ [ CapDelta CapNarrowed ("+ seccomp deny:" <> s) | s <- Set.toAscList (Set.difference nSc oSc) ]
+        _ -> []
+
       -- Static exec programs
       progAdded   = Set.toAscList (Set.difference (vsExecProgs new) (vsExecProgs old))
       progRemoved = Set.toAscList (Set.difference (vsExecProgs old) (vsExecProgs new))
@@ -628,7 +639,7 @@ diffVerifySummaries old new =
         [ CapDelta CapChanged ("+ exec:" <> p) | p <- progAdded ]
           ++ [ CapDelta CapChanged ("- exec:" <> p) | p <- progRemoved ]
 
-  in secDeltas ++ nsDeltas ++ bindDeltas ++ llPathDeltas ++ llNetDeltas ++ scopeDeltas ++ capDeltas ++ progDeltas
+  in secDeltas ++ nsDeltas ++ bindDeltas ++ llPathDeltas ++ llNetDeltas ++ scopeDeltas ++ capDeltas ++ scDeltas ++ progDeltas
   where
     mountBindInfo = \case
       CapBindRo s _ -> Just (s, True)
@@ -815,5 +826,8 @@ renderLL = \case
 
 renderSc :: SeccompSpec Text -> Text
 renderSc = \case
-  SeccompByProfile p -> "profile=" <> seccompProfileName p
-  SeccompByFile fp   -> "file=" <> fp
+  SeccompByProfile p         -> "profile=" <> seccompProfileName p
+  SeccompByFile fp           -> "file=" <> fp
+  SeccompComposed (Just p) [] -> "profile=" <> seccompProfileName p
+  SeccompComposed (Just p) ds -> "profile=" <> seccompProfileName p <> " deny=[" <> T.intercalate ", " ds <> "]"
+  SeccompComposed Nothing ds  -> "deny=[" <> T.intercalate ", " ds <> "]"

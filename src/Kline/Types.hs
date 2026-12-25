@@ -29,6 +29,9 @@ module Kline.Types
   , SeccompProfile (..)
   , seccompProfileToCInt
   , seccompProfileName
+  , seccompProfileSyscalls
+  , knownSeccompSyscalls
+  , seccompDeniedSyscalls
   , SeccompSpec (..)
   , Arg (..)
   , Cond (..)
@@ -36,6 +39,8 @@ module Kline.Types
   , normalizeChildExit
   ) where
 
+import Data.Set (Set)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Word (Word32, Word64)
 import Foreign.C.Types (CInt)
@@ -296,11 +301,56 @@ seccompProfileName = \case
   SeccompNoIoUring -> "no-io-uring"
   SeccompHardened  -> "hardened"
 
--- | Seccomp filter specification: curated profile or raw cBPF bytecode file.
+-- | Syscalls blocked by each built-in curated seccomp profile (mirrors
+-- @kline_seccomp_rules[]@ in @cbits/kline_linux.c@).
+seccompProfileSyscalls :: SeccompProfile -> [Text]
+seccompProfileSyscalls = \case
+  SeccompNoPtrace ->
+    [ "ptrace", "process_vm_readv", "process_vm_writev" ]
+  SeccompNoIoUring ->
+    [ "io_uring_setup", "io_uring_enter", "io_uring_register" ]
+  SeccompHardened ->
+    seccompProfileSyscalls SeccompNoPtrace
+      ++ seccompProfileSyscalls SeccompNoIoUring
+      ++ [ "bpf", "userfaultfd", "kexec_load", "kexec_file_load"
+         , "perf_event_open", "init_module", "finit_module", "delete_module"
+         , "reboot", "swapon", "swapoff"
+         , "mount", "umount2", "pivot_root"
+         , "open_tree", "move_mount", "fsopen", "fsconfig", "fsmount", "fspick", "mount_setattr"
+         , "unshare", "setns", "pidfd_getfd", "open_by_handle_at"
+         , "keyctl", "add_key", "request_key"
+         , "kcmp", "syslog", "acct", "quotactl"
+         ]
+
+-- | All Linux syscall names accepted in declarative @sec.seccomp deny=[...]@.
+knownSeccompSyscalls :: Set Text
+knownSeccompSyscalls = Set.fromList $
+  seccompProfileSyscalls SeccompHardened
+    ++ [ "clone3", "chroot", "name_to_handle_at"
+       , "pkey_alloc", "pkey_free", "pkey_mprotect"
+       , "settimeofday", "clock_settime", "adjtimex", "clock_adjtime"
+       , "sethostname", "setdomainname", "ioperm", "iopl"
+       , "mbind", "set_mempolicy", "move_pages", "migrate_pages"
+       , "vhangup", "socket", "execveat", "memfd_create", "fork", "vfork"
+       ]
+
+-- | Seccomp filter specification: curated profile, raw cBPF bytecode file, or
+-- declarative composition of an optional base profile plus extra denied syscalls.
 data SeccompSpec val
   = SeccompByProfile !SeccompProfile
   | SeccompByFile !val
+  | SeccompComposed !(Maybe SeccompProfile) ![Text]
   deriving (Eq, Ord, Show, Functor)
+
+-- | Effective set of denied syscall names for declarative seccomp specs
+-- ('Nothing' for opaque external cBPF files).
+seccompDeniedSyscalls :: SeccompSpec a -> Maybe (Set Text)
+seccompDeniedSyscalls = \case
+  SeccompByProfile p      -> Just (Set.fromList (seccompProfileSyscalls p))
+  SeccompByFile _         -> Nothing
+  SeccompComposed mP extra ->
+    let base = maybe Set.empty (Set.fromList . seccompProfileSyscalls) mP
+    in Just (Set.union base (Set.fromList extra))
 
 -- | Command argument: either a single scalar word or a spliced 0..N list.
 data Arg val listVal

@@ -92,6 +92,7 @@ test-suite kline-test
   type:             exitcode-stdio-1.0
   hs-source-dirs:   test
   main-is:          Main.hs
+  other-modules:    Props
   ghc-options:      -rtsopts -with-rtsopts=-V0
   build-depends:
     , base

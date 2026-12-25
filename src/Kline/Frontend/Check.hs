@@ -705,8 +705,9 @@ checkOneOpen sp env = \case
   StmtSeccomp spec -> do
     sec'  <- liftTypestate sp (checkStepSeccomp spec (ceSec env))
     cspec <- case spec of
-      SeccompByProfile p -> Right (SeccompByProfile p)
-      SeccompByFile fp   -> SeccompByFile <$> checkVal env fp
+      SeccompByProfile p    -> Right (SeccompByProfile p)
+      SeccompByFile fp      -> SeccompByFile <$> checkVal env fp
+      SeccompComposed mp ds -> Right (SeccompComposed mp ds)
     Right ([OSeccomp cspec], env { ceSec = sec' })
 
   StmtUnshare nss mapRoot -> do
