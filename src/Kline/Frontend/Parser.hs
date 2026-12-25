@@ -237,6 +237,7 @@ parseSingleStmt = do
       "ns.symlink"       -> parseMountSymlink
       "ns.pivot_root"    -> parsePivotRoot
       "ns.remount_ro"    -> parseMountRemountRo
+      "ns.proc"          -> parseMountProc
       "proc.pdeathsig"   -> parsePdeathsig
       "proc.subreaper"   -> parseSubreaper
       "proc.cgroup"      -> parseCgroupEnter
@@ -809,6 +810,12 @@ parseMountRemountRo = do
   sp <- locSpan <$> next
   tgt <- parseValExpr
   pure (Located sp (StmtMountRemountRo tgt))
+
+parseMountProc :: P (Located Stmt)
+parseMountProc = do
+  sp <- locSpan <$> next
+  tgt <- parseValExpr
+  pure (Located sp (StmtMountProc tgt))
 
 parseCgroupEnter :: P (Located Stmt)
 parseCgroupEnter = do

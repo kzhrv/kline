@@ -56,7 +56,7 @@ klineNamespaceCombinators = sort
   , "fd.lock", "fd.move", "fd.open", "fd.redir", "fd.swap"
   , "fs.cd", "fs.cwd", "fs.glob", "fs.umask"
   , "meta.get", "meta.list"
-  , "ns.bind_ro", "ns.bind_rw", "ns.hostname", "ns.pivot_root", "ns.remount_ro"
+  , "ns.bind_ro", "ns.bind_rw", "ns.hostname", "ns.pivot_root", "ns.proc", "ns.remount_ro"
   , "ns.symlink", "ns.tmpfs", "ns.unshare"
   , "proc.cgroup", "proc.cgroup_kill", "proc.pdeathsig", "proc.pid", "proc.subreaper"
   , "sec.cap_drop", "sec.landlock", "sec.no_new_privs", "sec.rlimit"
@@ -473,6 +473,7 @@ isOpenPreviewStmt (Located _ s) = case s of
   StmtMountSymlink {}  -> True
   StmtPivotRoot _      -> True
   StmtMountRemountRo _ -> True
+  StmtMountProc _      -> True
   StmtPdeathsig _      -> True
   StmtSubreaper        -> True
   StmtCgroupEnter _    -> True
@@ -520,6 +521,7 @@ summarizeSecDelta before after =
     ++ ["+net:none" | not (secNetDenied before) && secNetDenied after]
     ++ ["+sc" | not (secSeccomped before) && secSeccomped after]
     ++ ["+ns:mnt" | not (secHasMountNs before) && secHasMountNs after]
+    ++ ["+ns:pid" | not (secHasPidNs before) && secHasPidNs after]
     ++ ["+ns:net" | not (secHasNetNs before) && secHasNetNs after]
     ++ ["+ns:uts" | not (secHasUtsNs before) && secHasUtsNs after]
     ++ ["+cap_drop" | not (secCapsDropped before) && secCapsDropped after]

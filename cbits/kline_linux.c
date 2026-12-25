@@ -1095,6 +1095,22 @@ int kline_mount_remount_ro(const char *target) {
   return mount(NULL, target, NULL, MS_REMOUNT | MS_RDONLY | extra, NULL);
 }
 
+int kline_mount_proc(const char *target) {
+  if (!target || target[0] == '\0') {
+    errno = EINVAL;
+    return -1;
+  }
+  struct stat st;
+  if (stat(target, &st) < 0) {
+    if (errno == ENOENT) {
+      if (kline_mkdir_p(target, 0555) < 0) return -1;
+    } else {
+      return -1;
+    }
+  }
+  return mount("proc", target, "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
+}
+
 int kline_sethostname(const char *name) {
   return sethostname(name, strlen(name));
 }
@@ -1108,18 +1124,184 @@ int kline_sethostname(const char *name) {
 #define KLINE_AUDIT_ARCH 0
 #endif
 
-#define DENY_NR(nr) \
-  BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (nr), 0, 1), \
-  BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA))
+#define KLINE_PROF_NO_PTRACE  1u
+#define KLINE_PROF_NO_IOURING 2u
+#define KLINE_PROF_HARDENED   4u
 
-int kline_seccomp_profile(int profile_id) {
-#if KLINE_AUDIT_ARCH == 0
-  (void)profile_id;
-  errno = ENOSYS;
-  return -1;
-#else
-  struct sock_filter filter[64];
+typedef struct kline_seccomp_rule {
+  int nr;
+  const char *name;
+  uint32_t profiles;
+} kline_seccomp_rule;
+
+/* Single source of truth for enforcement, seccomp_unotify auditing, and syscall names. */
+static const kline_seccomp_rule kline_seccomp_rules[] = {
+#ifdef __NR_ptrace
+  { __NR_ptrace,            "ptrace",            KLINE_PROF_NO_PTRACE  | KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_process_vm_readv
+  { __NR_process_vm_readv,  "process_vm_readv",  KLINE_PROF_NO_PTRACE  | KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_process_vm_writev
+  { __NR_process_vm_writev, "process_vm_writev", KLINE_PROF_NO_PTRACE  | KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_io_uring_setup
+  { __NR_io_uring_setup,    "io_uring_setup",    KLINE_PROF_NO_IOURING | KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_io_uring_enter
+  { __NR_io_uring_enter,    "io_uring_enter",    KLINE_PROF_NO_IOURING | KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_io_uring_register
+  { __NR_io_uring_register, "io_uring_register", KLINE_PROF_NO_IOURING | KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_bpf
+  { __NR_bpf,               "bpf",               KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_userfaultfd
+  { __NR_userfaultfd,       "userfaultfd",       KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_kexec_load
+  { __NR_kexec_load,        "kexec_load",        KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_kexec_file_load
+  { __NR_kexec_file_load,   "kexec_file_load",   KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_perf_event_open
+  { __NR_perf_event_open,   "perf_event_open",   KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_init_module
+  { __NR_init_module,       "init_module",       KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_finit_module
+  { __NR_finit_module,      "finit_module",      KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_delete_module
+  { __NR_delete_module,     "delete_module",     KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_reboot
+  { __NR_reboot,            "reboot",            KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_swapon
+  { __NR_swapon,            "swapon",            KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_swapoff
+  { __NR_swapoff,           "swapoff",           KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_mount
+  { __NR_mount,             "mount",             KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_umount2
+  { __NR_umount2,           "umount2",           KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_pivot_root
+  { __NR_pivot_root,        "pivot_root",        KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_open_tree
+  { __NR_open_tree,         "open_tree",         KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_move_mount
+  { __NR_move_mount,        "move_mount",        KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_fsopen
+  { __NR_fsopen,            "fsopen",            KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_fsconfig
+  { __NR_fsconfig,          "fsconfig",          KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_fsmount
+  { __NR_fsmount,           "fsmount",           KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_fspick
+  { __NR_fspick,            "fspick",            KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_mount_setattr
+  { __NR_mount_setattr,     "mount_setattr",     KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_unshare
+  { __NR_unshare,           "unshare",           KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_setns
+  { __NR_setns,             "setns",             KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_pidfd_getfd
+  { __NR_pidfd_getfd,       "pidfd_getfd",       KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_open_by_handle_at
+  { __NR_open_by_handle_at, "open_by_handle_at", KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_keyctl
+  { __NR_keyctl,            "keyctl",            KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_add_key
+  { __NR_add_key,           "add_key",           KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_request_key
+  { __NR_request_key,       "request_key",       KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_kcmp
+  { __NR_kcmp,              "kcmp",              KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_syslog
+  { __NR_syslog,            "syslog",            KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_acct
+  { __NR_acct,              "acct",              KLINE_PROF_HARDENED },
+#endif
+#ifdef __NR_quotactl
+  { __NR_quotactl,          "quotactl",          KLINE_PROF_HARDENED },
+#endif
+  { -1, NULL, 0 }
+};
+
+static uint32_t profile_id_to_bit(int profile_id) {
+  switch (profile_id) {
+    case 1: return KLINE_PROF_NO_PTRACE;
+    case 2: return KLINE_PROF_NO_IOURING;
+    case 3: return KLINE_PROF_HARDENED;
+    default: return 0;
+  }
+}
+
+#if KLINE_AUDIT_ARCH != 0
+static int emit_net_addr_check(
+    struct sock_filter *f,
+    size_t *n,
+    size_t cap,
+    uint32_t nr,
+    unsigned addrlen_arg_idx) {
+  if (*n + 6 >= cap) {
+    errno = EOVERFLOW;
+    return -1;
+  }
+  f[(*n)++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 5);
+  f[(*n)++] = (struct sock_filter)BPF_STMT(
+      BPF_LD | BPF_W | BPF_ABS,
+      (uint32_t)(offsetof(struct seccomp_data, args) + addrlen_arg_idx * sizeof(uint64_t)));
+  f[(*n)++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)sizeof(struct sockaddr_in), 1, 0);
+  f[(*n)++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)sizeof(struct sockaddr_in6), 0, 1);
+  f[(*n)++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF);
+  f[(*n)++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+  return 0;
+}
+
+static int build_seccomp_profile_bpf(
+    struct sock_filter *filter,
+    size_t cap,
+    int profile_id,
+    int audit_net,
+    uint32_t deny_action,
+    size_t *out_len) {
+  uint32_t prof_bit = profile_id_to_bit(profile_id);
+  if (prof_bit == 0) {
+    errno = EINVAL;
+    return -1;
+  }
+
   size_t n = 0;
+  if (n + 5 >= cap) {
+    errno = EOVERFLOW;
+    return -1;
+  }
 
   /* Verify native architecture to defeat 32-bit compat syscall table confusion. */
   filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, arch));
@@ -1127,93 +1309,48 @@ int kline_seccomp_profile(int profile_id) {
   filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
   filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, nr));
 
-  if (profile_id == 1 || profile_id == 3) {
-#ifdef __NR_ptrace
-    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_ptrace, 0, 1);
-    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
+  if (audit_net) {
+#ifdef __NR_connect
+    if (emit_net_addr_check(filter, &n, cap, __NR_connect, 2) < 0) return -1;
 #endif
-#ifdef __NR_process_vm_readv
-    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_process_vm_readv, 0, 1);
-    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
+#ifdef __NR_bind
+    if (emit_net_addr_check(filter, &n, cap, __NR_bind, 2) < 0) return -1;
 #endif
-#ifdef __NR_process_vm_writev
-    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_process_vm_writev, 0, 1);
-    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
+#ifdef __NR_sendto
+    if (emit_net_addr_check(filter, &n, cap, __NR_sendto, 5) < 0) return -1;
 #endif
   }
 
-  if (profile_id == 2 || profile_id == 3) {
-#ifdef __NR_io_uring_setup
-    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_io_uring_setup, 0, 1);
-    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
-#endif
-#ifdef __NR_io_uring_enter
-    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_io_uring_enter, 0, 1);
-    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
-#endif
-#ifdef __NR_io_uring_register
-    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_io_uring_register, 0, 1);
-    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
-#endif
-  }
-
-  if (profile_id == 3) {
-    const int extra[] = {
-#ifdef __NR_bpf
-      __NR_bpf,
-#endif
-#ifdef __NR_userfaultfd
-      __NR_userfaultfd,
-#endif
-#ifdef __NR_kexec_load
-      __NR_kexec_load,
-#endif
-#ifdef __NR_kexec_file_load
-      __NR_kexec_file_load,
-#endif
-#ifdef __NR_perf_event_open
-      __NR_perf_event_open,
-#endif
-#ifdef __NR_init_module
-      __NR_init_module,
-#endif
-#ifdef __NR_finit_module
-      __NR_finit_module,
-#endif
-#ifdef __NR_delete_module
-      __NR_delete_module,
-#endif
-#ifdef __NR_reboot
-      __NR_reboot,
-#endif
-#ifdef __NR_swapon
-      __NR_swapon,
-#endif
-#ifdef __NR_swapoff
-      __NR_swapoff,
-#endif
-#ifdef __NR_mount
-      __NR_mount,
-#endif
-#ifdef __NR_umount2
-      __NR_umount2,
-#endif
-#ifdef __NR_pivot_root
-      __NR_pivot_root,
-#endif
-      -1
-    };
-    for (size_t i = 0; extra[i] >= 0; i++) {
-      filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)extra[i], 0, 1);
-      filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
+  for (size_t i = 0; kline_seccomp_rules[i].nr >= 0; i++) {
+    if (kline_seccomp_rules[i].profiles & prof_bit) {
+      if (n + 3 >= cap) {
+        errno = EOVERFLOW;
+        return -1;
+      }
+      filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)kline_seccomp_rules[i].nr, 0, 1);
+      filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, deny_action);
     }
-  } else if (profile_id != 1 && profile_id != 2) {
-    errno = EINVAL;
-    return -1;
   }
 
   filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+  *out_len = n;
+  return 0;
+}
+#endif
 
+int kline_seccomp_profile(int profile_id) {
+#if KLINE_AUDIT_ARCH == 0
+  (void)profile_id;
+  errno = ENOSYS;
+  return -1;
+#else
+  struct sock_filter filter[192];
+  size_t n = 0;
+  if (build_seccomp_profile_bpf(
+          filter, 192, profile_id, 0,
+          SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA), &n) < 0) {
+    return -1;
+  }
   struct sock_fprog prog;
   prog.len = (unsigned short)n;
   prog.filter = filter;
@@ -1366,78 +1503,25 @@ static int kline_recv_fd_nb(int sock_fd, int *out_fd) {
 }
 
 static const char *kline_syscall_name(int nr) {
-  switch (nr) {
-#ifdef __NR_ptrace
-    case __NR_ptrace: return "ptrace";
-#endif
-#ifdef __NR_process_vm_readv
-    case __NR_process_vm_readv: return "process_vm_readv";
-#endif
-#ifdef __NR_process_vm_writev
-    case __NR_process_vm_writev: return "process_vm_writev";
-#endif
-#ifdef __NR_io_uring_setup
-    case __NR_io_uring_setup: return "io_uring_setup";
-#endif
-#ifdef __NR_io_uring_enter
-    case __NR_io_uring_enter: return "io_uring_enter";
-#endif
-#ifdef __NR_io_uring_register
-    case __NR_io_uring_register: return "io_uring_register";
-#endif
-#ifdef __NR_bpf
-    case __NR_bpf: return "bpf";
-#endif
-#ifdef __NR_userfaultfd
-    case __NR_userfaultfd: return "userfaultfd";
-#endif
-#ifdef __NR_kexec_load
-    case __NR_kexec_load: return "kexec_load";
-#endif
-#ifdef __NR_kexec_file_load
-    case __NR_kexec_file_load: return "kexec_file_load";
-#endif
-#ifdef __NR_perf_event_open
-    case __NR_perf_event_open: return "perf_event_open";
-#endif
-#ifdef __NR_init_module
-    case __NR_init_module: return "init_module";
-#endif
-#ifdef __NR_finit_module
-    case __NR_finit_module: return "finit_module";
-#endif
-#ifdef __NR_delete_module
-    case __NR_delete_module: return "delete_module";
-#endif
-#ifdef __NR_reboot
-    case __NR_reboot: return "reboot";
-#endif
-#ifdef __NR_swapon
-    case __NR_swapon: return "swapon";
-#endif
-#ifdef __NR_swapoff
-    case __NR_swapoff: return "swapoff";
-#endif
-#ifdef __NR_mount
-    case __NR_mount: return "mount";
-#endif
-#ifdef __NR_umount2
-    case __NR_umount2: return "umount2";
-#endif
-#ifdef __NR_pivot_root
-    case __NR_pivot_root: return "pivot_root";
-#endif
-#ifdef __NR_connect
-    case __NR_connect: return "connect";
-#endif
-    default: return "unknown";
+  for (size_t i = 0; kline_seccomp_rules[i].nr >= 0; i++) {
+    if (kline_seccomp_rules[i].nr == nr) return kline_seccomp_rules[i].name;
   }
+#ifdef __NR_connect
+  if (nr == __NR_connect) return "connect";
+#endif
+#ifdef __NR_bind
+  if (nr == __NR_bind) return "bind";
+#endif
+#ifdef __NR_sendto
+  if (nr == __NR_sendto) return "sendto";
+#endif
+  return "unknown";
 }
 
 /*
  * Install a built-in seccomp profile with SECCOMP_FILTER_FLAG_NEW_LISTENER so
- * denied syscalls (and IPv4/IPv6 connect() when audit_net != 0) notify the
- * parent supervisor for runtime capability denial capture.
+ * denied syscalls (and IPv4/IPv6 connect/bind/sendto when audit_net != 0)
+ * notify the parent supervisor for runtime capability denial capture.
  * Returns the listener fd (>= 0) on success, or -1 with errno on failure.
  */
 int kline_seccomp_profile_unotify(int profile_id, int audit_net) {
@@ -1447,113 +1531,13 @@ int kline_seccomp_profile_unotify(int profile_id, int audit_net) {
   errno = ENOSYS;
   return -1;
 #else
-  struct sock_filter filter[96];
+  struct sock_filter filter[192];
   size_t n = 0;
-
-  filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, arch));
-  filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, KLINE_AUDIT_ARCH, 1, 0);
-  filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
-  filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, nr));
-
-#ifdef __NR_connect
-  if (audit_net) {
-    /* Cold-path only: intercept connect() with sockaddr_in (16) or sockaddr_in6 (28) addrlen. */
-    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_connect, 0, 5);
-    filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)(offsetof(struct seccomp_data, args) + 2 * sizeof(uint64_t)));
-    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)sizeof(struct sockaddr_in), 1, 0);
-    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)sizeof(struct sockaddr_in6), 0, 1);
-    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF);
-    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
-  }
-#endif
-
-  if (profile_id == 1 || profile_id == 3) {
-#ifdef __NR_ptrace
-    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_ptrace, 0, 1);
-    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF);
-#endif
-#ifdef __NR_process_vm_readv
-    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_process_vm_readv, 0, 1);
-    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF);
-#endif
-#ifdef __NR_process_vm_writev
-    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_process_vm_writev, 0, 1);
-    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF);
-#endif
-  }
-
-  if (profile_id == 2 || profile_id == 3) {
-#ifdef __NR_io_uring_setup
-    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_io_uring_setup, 0, 1);
-    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF);
-#endif
-#ifdef __NR_io_uring_enter
-    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_io_uring_enter, 0, 1);
-    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF);
-#endif
-#ifdef __NR_io_uring_register
-    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_io_uring_register, 0, 1);
-    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF);
-#endif
-  }
-
-  if (profile_id == 3) {
-    const int extra[] = {
-#ifdef __NR_bpf
-      __NR_bpf,
-#endif
-#ifdef __NR_userfaultfd
-      __NR_userfaultfd,
-#endif
-#ifdef __NR_kexec_load
-      __NR_kexec_load,
-#endif
-#ifdef __NR_kexec_file_load
-      __NR_kexec_file_load,
-#endif
-#ifdef __NR_perf_event_open
-      __NR_perf_event_open,
-#endif
-#ifdef __NR_init_module
-      __NR_init_module,
-#endif
-#ifdef __NR_finit_module
-      __NR_finit_module,
-#endif
-#ifdef __NR_delete_module
-      __NR_delete_module,
-#endif
-#ifdef __NR_reboot
-      __NR_reboot,
-#endif
-#ifdef __NR_swapon
-      __NR_swapon,
-#endif
-#ifdef __NR_swapoff
-      __NR_swapoff,
-#endif
-#ifdef __NR_mount
-      __NR_mount,
-#endif
-#ifdef __NR_umount2
-      __NR_umount2,
-#endif
-#ifdef __NR_pivot_root
-      __NR_pivot_root,
-#endif
-      -1
-    };
-    for (size_t i = 0; extra[i] >= 0; i++) {
-      filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)extra[i], 0, 1);
-      filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF);
-    }
-  } else if (profile_id != 1 && profile_id != 2) {
-    errno = EINVAL;
+  if (build_seccomp_profile_bpf(
+          filter, 192, profile_id, audit_net,
+          SECCOMP_RET_USER_NOTIF, &n) < 0) {
     return -1;
   }
-
-  filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
-
   struct sock_fprog prog;
   prog.len = (unsigned short)n;
   prog.filter = filter;
@@ -1587,23 +1571,44 @@ static void read_proc_comm(pid_t pid, char *out, size_t out_sz) {
   }
 }
 
-static void write_audit_line(int out_fd, const char *line, int *event_count) {
-  if (out_fd < 0 || *event_count >= 128) return;
+#define KLINE_MAX_AUDIT_EVENTS 128
+
+typedef struct kline_audit_log {
+  int out_fd;
+  int count;
+  uint64_t seen[KLINE_MAX_AUDIT_EVENTS];
+} kline_audit_log;
+
+static uint64_t fnv1a_64(const char *s) {
+  uint64_t h = 14695981039346656037ULL;
+  for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
+    h ^= (uint64_t)(*p);
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+static void write_audit_line(kline_audit_log *log, const char *line) {
+  if (!log || log->out_fd < 0 || log->count >= KLINE_MAX_AUDIT_EVENTS) return;
+  uint64_t h = fnv1a_64(line);
+  for (int i = 0; i < log->count; i++) {
+    if (log->seen[i] == h) return;
+  }
+  log->seen[log->count++] = h;
   size_t len = strlen(line);
   size_t off = 0;
   while (off < len) {
-    ssize_t w = write(out_fd, line + off, len - off);
+    ssize_t w = write(log->out_fd, line + off, len - off);
     if (w < 0) {
       if (errno == EINTR) continue;
       return;
     }
     off += (size_t)w;
   }
-  (*event_count)++;
 }
 
 #if defined(SECCOMP_IOCTL_NOTIF_RECV) && defined(SECCOMP_IOCTL_NOTIF_SEND) && defined(SECCOMP_USER_NOTIF_FLAG_CONTINUE)
-static void handle_seccomp_notif(int notif_fd, int out_fd, int *event_count) {
+static void handle_seccomp_notif(int notif_fd, kline_audit_log *log) {
   struct seccomp_notif req;
   struct seccomp_notif_resp resp;
   memset(&req, 0, sizeof(req));
@@ -1617,13 +1622,39 @@ static void handle_seccomp_notif(int notif_fd, int out_fd, int *event_count) {
   read_proc_comm((pid_t)req.pid, comm, sizeof(comm));
   resp.id = req.id;
 
+  int is_net_call = 0;
+  uint64_t remote_ptr = 0;
+  uint64_t addr_len = 0;
+  const char *op_prefix = "";
 #ifdef __NR_connect
   if (req.data.nr == __NR_connect) {
+    is_net_call = 1;
+    remote_ptr = req.data.args[1];
+    addr_len = req.data.args[2];
+    op_prefix = "";
+  }
+#endif
+#ifdef __NR_bind
+  if (!is_net_call && req.data.nr == __NR_bind) {
+    is_net_call = 1;
+    remote_ptr = req.data.args[1];
+    addr_len = req.data.args[2];
+    op_prefix = "bind:";
+  }
+#endif
+#ifdef __NR_sendto
+  if (!is_net_call && req.data.nr == __NR_sendto) {
+    is_net_call = 1;
+    remote_ptr = req.data.args[4];
+    addr_len = req.data.args[5];
+    op_prefix = "sendto:";
+  }
+#endif
+
+  if (is_net_call) {
     char addr_buf[128] = "";
-    int log_it = 1;
-    uint64_t remote_ptr = req.data.args[1];
-    uint64_t addr_len = req.data.args[2];
-    if (remote_ptr != 0 && addr_len >= sizeof(struct sockaddr_in) && addr_len <= sizeof(struct sockaddr_storage)) {
+    int log_it = (remote_ptr != 0);
+    if (log_it && addr_len >= sizeof(struct sockaddr_in) && addr_len <= sizeof(struct sockaddr_storage)) {
       if (ioctl(notif_fd, SECCOMP_IOCTL_NOTIF_ID_VALID, &req.id) == 0) {
         struct sockaddr_storage ss;
         memset(&ss, 0, sizeof(ss));
@@ -1636,13 +1667,13 @@ static void handle_seccomp_notif(int notif_fd, int out_fd, int *event_count) {
             struct sockaddr_in *sin = (struct sockaddr_in *)&ss;
             char ip[INET_ADDRSTRLEN] = "";
             if (inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof(ip))) {
-              snprintf(addr_buf, sizeof(addr_buf), "%s:%u", ip, (unsigned)ntohs(sin->sin_port));
+              snprintf(addr_buf, sizeof(addr_buf), "%s%s:%u", op_prefix, ip, (unsigned)ntohs(sin->sin_port));
             }
           } else if (ss.ss_family == AF_INET6 && nread >= (ssize_t)sizeof(struct sockaddr_in6)) {
             struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&ss;
             char ip[INET6_ADDRSTRLEN] = "";
             if (inet_ntop(AF_INET6, &sin6->sin6_addr, ip, sizeof(ip))) {
-              snprintf(addr_buf, sizeof(addr_buf), "[%s]:%u", ip, (unsigned)ntohs(sin6->sin6_port));
+              snprintf(addr_buf, sizeof(addr_buf), "%s[%s]:%u", op_prefix, ip, (unsigned)ntohs(sin6->sin6_port));
             }
           } else {
             /* Non-IP family (e.g. AF_UNIX accidentally 16/28 bytes): do not log as net denial. */
@@ -1650,7 +1681,7 @@ static void handle_seccomp_notif(int notif_fd, int out_fd, int *event_count) {
           }
         } else {
           /* process_vm_readv unavailable (e.g. dumpable=0); infer IPv4/IPv6 from addrlen. */
-          snprintf(addr_buf, sizeof(addr_buf), "%s",
+          snprintf(addr_buf, sizeof(addr_buf), "%s%s", op_prefix,
                    (addr_len == sizeof(struct sockaddr_in6)) ? "ipv6" : "ipv4");
         }
       }
@@ -1658,7 +1689,7 @@ static void handle_seccomp_notif(int notif_fd, int out_fd, int *event_count) {
     if (log_it) {
       char line[256];
       snprintf(line, sizeof(line), "net\t%s\t%s\n", comm, addr_buf);
-      write_audit_line(out_fd, line, event_count);
+      write_audit_line(log, line);
     }
     /* Continue into kernel so NsNet + Landlock enforce the real network denial. */
     resp.error = 0;
@@ -1667,14 +1698,13 @@ static void handle_seccomp_notif(int notif_fd, int out_fd, int *event_count) {
     (void)ioctl(notif_fd, SECCOMP_IOCTL_NOTIF_SEND, &resp);
     return;
   }
-#endif
 
-  /* Denied SeccompHardened syscall: record and enforce exact -EPERM. */
+  /* Denied seccomp syscall: record and enforce exact -EPERM. */
   {
     const char *sname = kline_syscall_name((int)req.data.nr);
     char line[256];
     snprintf(line, sizeof(line), "seccomp\t%s\t%d\t%s\n", sname, (int)req.data.nr, comm);
-    write_audit_line(out_fd, line, event_count);
+    write_audit_line(log, line);
   }
   resp.error = -EPERM;
   resp.val = 0;
@@ -1725,7 +1755,9 @@ int kline_wait_pid_audited(pid_t pid, int sock_fd, int out_fd, int *out_code) {
   int notif_fds[KLINE_MAX_AUDIT_NOTIFS];
   int n_notifs = 0;
   int sock_open = (sock_fd >= 0);
-  int event_count = 0;
+  kline_audit_log log;
+  memset(&log, 0, sizeof(log));
+  log.out_fd = out_fd;
 
   for (;;) {
     struct pollfd pfds[2 + KLINE_MAX_AUDIT_NOTIFS];
@@ -1777,7 +1809,7 @@ int kline_wait_pid_audited(pid_t pid, int sock_fd, int out_fd, int *out_code) {
     for (int i = 0; i < n_notifs; i++) {
       short rev = (i < (int)nfds - notif_base) ? pfds[notif_base + i].revents : 0;
       if (rev & POLLIN) {
-        handle_seccomp_notif(notif_fds[i], out_fd, &event_count);
+        handle_seccomp_notif(notif_fds[i], &log);
       }
       if (rev & (POLLHUP | POLLERR)) {
         close(notif_fds[i]);
@@ -1805,7 +1837,7 @@ int kline_wait_pid_audited(pid_t pid, int sock_fd, int out_fd, int *out_code) {
         if (poll(drain_pfds, (nfds_t)n_notifs, 0) > 0) {
           for (int i = 0; i < n_notifs; i++) {
             if (drain_pfds[i].revents & POLLIN) {
-              handle_seccomp_notif(notif_fds[i], out_fd, &event_count);
+              handle_seccomp_notif(notif_fds[i], &log);
             }
           }
         }
@@ -2141,10 +2173,9 @@ int kline_poll_job_pid(pid_t pid, int *out_code) {
 typedef struct kline_audit_session {
   int sock_fd;
   int sock_open;
-  int aud_fd;
   int notif_fds[KLINE_MAX_AUDIT_NOTIFS];
   int n_notifs;
-  int event_count;
+  kline_audit_log log;
 } kline_audit_session;
 
 kline_audit_session *kline_audit_session_create(int *out_child_sv1) {
@@ -2163,15 +2194,15 @@ kline_audit_session *kline_audit_session_create(int *out_child_sv1) {
   }
   s->sock_fd = kline_relocate_high_cloexec(sv0);
   s->sock_open = 1;
-  s->aud_fd = (aud_fd >= 0) ? kline_relocate_high_cloexec(aud_fd) : -1;
+  s->log.out_fd = (aud_fd >= 0) ? kline_relocate_high_cloexec(aud_fd) : -1;
+  s->log.count = 0;
   s->n_notifs = 0;
-  s->event_count = 0;
   *out_child_sv1 = sv1;
   return s;
 }
 
 int kline_audit_session_fd(const kline_audit_session *s) {
-  return s ? s->aud_fd : -1;
+  return s ? s->log.out_fd : -1;
 }
 
 void kline_audit_session_drain(kline_audit_session *s) {
@@ -2191,7 +2222,7 @@ void kline_audit_session_drain(kline_audit_session *s) {
       int w = 0;
       for (int i = 0; i < s->n_notifs; i++) {
         if (drain_pfds[i].revents & POLLIN) {
-          handle_seccomp_notif(s->notif_fds[i], s->aud_fd, &s->event_count);
+          handle_seccomp_notif(s->notif_fds[i], &s->log);
         }
         if (drain_pfds[i].revents & (POLLHUP | POLLERR)) {
           close(s->notif_fds[i]);
@@ -2208,7 +2239,7 @@ void kline_audit_session_drain(kline_audit_session *s) {
 void kline_audit_session_close(kline_audit_session *s) {
   if (!s) return;
   if (s->sock_fd >= 0) close(s->sock_fd);
-  if (s->aud_fd >= 0) close(s->aud_fd);
+  if (s->log.out_fd >= 0) close(s->log.out_fd);
   for (int i = 0; i < s->n_notifs; i++) {
     if (s->notif_fds[i] >= 0) close(s->notif_fds[i]);
   }
@@ -2239,7 +2270,7 @@ static void service_audit_slots(const struct pollfd *pfds, const audit_pfd_slot 
     for (int i = 0; i < s->n_notifs; i++) {
       short rev = (i < slots[k].old_n_notifs) ? pfds[slots[k].notif_base + i].revents : 0;
       if (rev & POLLIN) {
-        handle_seccomp_notif(s->notif_fds[i], s->aud_fd, &s->event_count);
+        handle_seccomp_notif(s->notif_fds[i], &s->log);
       }
       if (rev & (POLLHUP | POLLERR)) {
         close(s->notif_fds[i]);

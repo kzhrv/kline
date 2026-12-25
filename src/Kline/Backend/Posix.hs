@@ -176,6 +176,9 @@ foreign import ccall unsafe "kline_pivot_root"
 foreign import ccall unsafe "kline_mount_remount_ro"
   c_mount_remount_ro :: CString -> IO CInt
 
+foreign import ccall unsafe "kline_mount_proc"
+  c_mount_proc :: CString -> IO CInt
+
 foreign import ccall unsafe "kline_seccomp_profile"
   c_seccomp_profile :: CInt -> IO CInt
 
@@ -673,6 +676,37 @@ spawnChild (Posix sub) ctx = do
     flushStd
     exitIntImmediately code
 
+-- | Fork the PID-1 child after @unshare(CLONE_NEWPID)@ so the continuation
+-- executes as PID 1 inside the new PID namespace, with @PR_SET_PDEATHSIG(SIGKILL)@
+-- ensuring parent death wipes the namespace and @SIGINT@/@SIGTERM@ forwarding
+-- with @SIGKILL@ escalation from the outer shim process.
+enterPidNsChild :: (PosixCtx -> IO Int) -> PosixCtx -> IO Int
+enterPidNsChild k ctx = do
+  flushStd
+  childPid <- forkProcess $ do
+    c_child_reset_sigmask
+    void (c_set_pdeathsig 9 0)
+    code <-
+      ((k ctx { posixExpectedPpid = Nothing })
+        `catch` \(ExecFailure prog err) -> do
+          hPutStrLn stderr ("kline: exec " <> prog <> ": " <> show err)
+          pure (if isDoesNotExistError err then 127 else 126))
+        `catch` \(someErr :: SomeException) -> do
+          hPutStrLn stderr ("kline: " <> show someErr)
+          pure 111
+    flushStd
+    exitIntImmediately code
+  forM_ (posixAuditSockFd ctx) (ignoreIO . closeFd)
+  alloca $ \codePtr ->
+    alloca $ \sigPtr -> do
+      wrc <- c_wait_pid_defer childPid codePtr sigPtr
+      if wrc < 0
+        then waitForPid childPid
+        else do
+          c <- fromIntegral <$> peek codePtr
+          s <- fromIntegral <$> peek sigPtr
+          pure (if s /= 0 then KT.exitCodeFromSignal s else c)
+
 waitForPid :: ProcessID -> IO Int
 waitForPid p = do
   mstat <- getProcessStatus True False p
@@ -1138,9 +1172,12 @@ instance KlineOpen Posix where
           { posixOfflineNet = posixOfflineNet ctx || KT.NsNet `elem` nss
           , posixKeptCaps   = if KT.NsUser `elem` nss then [] else posixKeptCaps ctx
           }
+        continueAfterUnshare cctx
+          | KT.NsPid `elem` nss = enterPidNsChild k cctx
+          | otherwise           = k cctx
     rc <- c_unshare nsMask mr
     if rc == 0
-      then k ctx'
+      then continueAfterUnshare ctx'
       else do
         e <- getErrno
         -- Linux returns EINVAL from unshare(CLONE_NEWUSER) if an RTS helper
@@ -1151,8 +1188,9 @@ instance KlineOpen Posix where
           then do
             let child = Posix $ \cctx -> do
                   checkC "ns.unshare" (c_unshare nsMask mr)
-                  k cctx
+                  continueAfterUnshare cctx
             p <- spawnChild child ctx'
+            forM_ (posixAuditSockFd ctx') (ignoreIO . closeFd)
             waitForPid p
           else throwIO (errnoToIOError "ns.unshare" e Nothing Nothing)
 
@@ -1183,6 +1221,10 @@ instance KlineOpen Posix where
 
   kMountRemountRo (PosixVal target) (Posix k) = Posix $ \ctx -> do
     withCString (T.unpack target) (checkC "ns.remount_ro" . c_mount_remount_ro)
+    k ctx
+
+  kMountProc (PosixVal target) (Posix k) = Posix $ \ctx -> do
+    withCString (T.unpack target) (checkC "ns.proc" . c_mount_proc)
     k ctx
 
   kPdeathsig sig (Posix k) = Posix $ \ctx -> do

@@ -40,6 +40,7 @@ module Kline.Typestate
   , checkStepUnshare
   , checkStepHostname
   , checkStepMountOp
+  , checkStepMountProc
   , checkStepMountSymlink
   ) where
 
@@ -58,35 +59,39 @@ data PrivState = PrivNormal | PrivUnpriv
 -- | Monotonic Linux security typestate tracked statically along every
 -- continuation path and joined conservatively across @splice@ branches.
 data SecState = SecState
-  { secNoNewPrivs   :: !Bool
-  , secPriv         :: !PrivState
-  , secKeptNetBind  :: !Bool
-  , secHasUtsNs     :: !Bool
-  , secHasMountNs   :: !Bool
-  , secHasNetNs     :: !Bool
-  , secUserNsCaps   :: !Bool
-  , secCapsDropped  :: !Bool
-  , secLandlocked   :: !Bool
-  , secNetDenied    :: !Bool
-  , secSeccomped    :: !Bool
-  , secMountBlocked :: !Bool
+  { secNoNewPrivs     :: !Bool
+  , secPriv           :: !PrivState
+  , secKeptNetBind    :: !Bool
+  , secHasUtsNs       :: !Bool
+  , secHasMountNs     :: !Bool
+  , secHasNetNs       :: !Bool
+  , secHasPidNs       :: !Bool
+  , secUserNsCaps     :: !Bool
+  , secCapsDropped    :: !Bool
+  , secLandlocked     :: !Bool
+  , secNetDenied      :: !Bool
+  , secSeccomped      :: !Bool
+  , secMountBlocked   :: !Bool
+  , secUnshareBlocked :: !Bool
   }
   deriving (Eq, Show)
 
 initialSecState :: SecState
 initialSecState = SecState
-  { secNoNewPrivs   = False
-  , secPriv         = PrivNormal
-  , secKeptNetBind  = False
-  , secHasUtsNs     = False
-  , secHasMountNs   = False
-  , secHasNetNs     = False
-  , secUserNsCaps   = False
-  , secCapsDropped  = False
-  , secLandlocked   = False
-  , secNetDenied    = False
-  , secSeccomped    = False
-  , secMountBlocked = False
+  { secNoNewPrivs     = False
+  , secPriv           = PrivNormal
+  , secKeptNetBind    = False
+  , secHasUtsNs       = False
+  , secHasMountNs     = False
+  , secHasNetNs       = False
+  , secHasPidNs       = False
+  , secUserNsCaps     = False
+  , secCapsDropped    = False
+  , secLandlocked     = False
+  , secNetDenied      = False
+  , secSeccomped      = False
+  , secMountBlocked   = False
+  , secUnshareBlocked = False
   }
 
 -- | Conservative meet across control-flow branches:
@@ -94,18 +99,20 @@ initialSecState = SecState
 -- capability losses combine with @||@.
 joinSec :: SecState -> SecState -> SecState
 joinSec a b = SecState
-  { secNoNewPrivs   = secNoNewPrivs a && secNoNewPrivs b
-  , secPriv         = if secPriv a == PrivUnpriv || secPriv b == PrivUnpriv then PrivUnpriv else PrivNormal
-  , secKeptNetBind  = secKeptNetBind a && secKeptNetBind b
-  , secHasUtsNs     = secHasUtsNs a && secHasUtsNs b
-  , secHasMountNs   = secHasMountNs a && secHasMountNs b
-  , secHasNetNs     = secHasNetNs a && secHasNetNs b
-  , secUserNsCaps   = secUserNsCaps a && secUserNsCaps b
-  , secCapsDropped  = secCapsDropped a || secCapsDropped b
-  , secLandlocked   = secLandlocked a && secLandlocked b
-  , secNetDenied    = secNetDenied a || secNetDenied b
-  , secSeccomped    = secSeccomped a && secSeccomped b
-  , secMountBlocked = secMountBlocked a || secMountBlocked b
+  { secNoNewPrivs     = secNoNewPrivs a && secNoNewPrivs b
+  , secPriv           = if secPriv a == PrivUnpriv || secPriv b == PrivUnpriv then PrivUnpriv else PrivNormal
+  , secKeptNetBind    = secKeptNetBind a && secKeptNetBind b
+  , secHasUtsNs       = secHasUtsNs a && secHasUtsNs b
+  , secHasMountNs     = secHasMountNs a && secHasMountNs b
+  , secHasNetNs       = secHasNetNs a && secHasNetNs b
+  , secHasPidNs       = secHasPidNs a && secHasPidNs b
+  , secUserNsCaps     = secUserNsCaps a && secUserNsCaps b
+  , secCapsDropped    = secCapsDropped a || secCapsDropped b
+  , secLandlocked     = secLandlocked a && secLandlocked b
+  , secNetDenied      = secNetDenied a || secNetDenied b
+  , secSeccomped      = secSeccomped a && secSeccomped b
+  , secMountBlocked   = secMountBlocked a || secMountBlocked b
+  , secUnshareBlocked = secUnshareBlocked a || secUnshareBlocked b
   }
 
 -- ---------------------------------------------------------------------------
@@ -380,16 +387,19 @@ checkStepSeccomp spec sec
   | not (secNoNewPrivs sec) =
       Left "typestate error: 'sec.seccomp' requires 'sec.no_new_privs' first"
   | otherwise =
-      let blocksMount = case spec of
+      let isHardened = case spec of
             SeccompByProfile SeccompHardened -> True
             _                                -> False
       in Right sec
-           { secSeccomped    = True
-           , secMountBlocked = secMountBlocked sec || blocksMount
+           { secSeccomped      = True
+           , secMountBlocked   = secMountBlocked sec || isHardened
+           , secUnshareBlocked = secUnshareBlocked sec || isHardened
            }
 
 checkStepUnshare :: [NsKind] -> SecState -> Either Text SecState
 checkStepUnshare nss sec
+  | secUnshareBlocked sec =
+      Left "typestate error: 'ns.unshare' cannot appear after 'sec.seccomp profile=hardened' (which denies unshare/setns syscalls)"
   | (secPriv sec == PrivUnpriv || secCapsDropped sec) && not (secUserNsCaps sec) && NsUser `notElem` nss =
       Left "typestate error: unprivileged 'ns.unshare' requires including 'user' namespace"
   | otherwise =
@@ -398,6 +408,7 @@ checkStepUnshare nss sec
            { secHasUtsNs    = secHasUtsNs sec || (NsUts `elem` nss)
            , secHasMountNs  = secHasMountNs sec || (NsMount `elem` nss)
            , secHasNetNs    = secHasNetNs sec || (NsNet `elem` nss)
+           , secHasPidNs    = secHasPidNs sec || (NsPid `elem` nss)
            , secUserNsCaps  = if enteredUser then True else secUserNsCaps sec
            , secCapsDropped = if enteredUser then False else secCapsDropped sec
            }
@@ -418,6 +429,16 @@ checkStepMountOp opName sec
       Left ("typestate error: '" <> opName <> "' cannot appear after 'sec.seccomp profile=hardened' (which denies mount/pivot_root syscalls)")
   | secCapsDropped sec =
       Left ("typestate error: '" <> opName <> "' cannot appear after 'sec.cap_drop' without SYS_ADMIN")
+  | otherwise = Right sec
+
+checkStepMountProc :: SecState -> Either Text SecState
+checkStepMountProc sec
+  | not (secHasMountNs sec) || not (secHasPidNs sec) =
+      Left "typestate error: 'ns.proc' requires 'ns.unshare ... pid mount' first"
+  | secMountBlocked sec =
+      Left "typestate error: 'ns.proc' cannot appear after 'sec.seccomp profile=hardened' (which denies mount syscalls)"
+  | secCapsDropped sec =
+      Left "typestate error: 'ns.proc' cannot appear after 'sec.cap_drop' without SYS_ADMIN"
   | otherwise = Right sec
 
 checkStepMountSymlink :: SecState -> Either Text SecState

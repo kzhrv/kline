@@ -120,6 +120,7 @@ data Stmt
   | StmtMountSymlink !(Located ValExpr) !(Located ValExpr)
   | StmtPivotRoot !(Located ValExpr)
   | StmtMountRemountRo !(Located ValExpr)
+  | StmtMountProc !(Located ValExpr)
   | StmtPdeathsig !Sig
   | StmtSubreaper
   | StmtCgroupEnter !(Located ValExpr)

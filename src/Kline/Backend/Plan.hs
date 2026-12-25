@@ -431,6 +431,9 @@ instance KlineOpen Plan where
   kMountRemountRo target (Plan k) =
     Plan ((("ns.remount_ro " <> renderVal target) :) <$> k)
 
+  kMountProc target (Plan k) =
+    Plan ((("ns.proc " <> renderVal target) :) <$> k)
+
   kPdeathsig sig (Plan k) =
     Plan ((("proc.pdeathsig " <> sigName sig) :) <$> k)
 

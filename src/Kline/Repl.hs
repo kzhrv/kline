@@ -401,6 +401,7 @@ extractSetupPrefix ops =
       OMountSymlink _ _ -> True
       OPivotRoot _      -> True
       OMountRemountRo _ -> True
+      OMountProc _      -> True
       OPdeathsig _      -> True
       OSubreaper        -> True
       OCgroupEnter _    -> True
@@ -420,6 +421,7 @@ summarizeOpsTags sec ops hasScratch =
       hasTmpfs = any (\case OMountTmpfs _ _ -> True; _ -> False) ops
       nsParts =
         ["mnt" | secHasMountNs sec]
+          ++ ["pid" | secHasPidNs sec]
           ++ ["net" | secHasNetNs sec]
           ++ ["uts" | secHasUtsNs sec]
       nsTag = if null nsParts then [] else ["ns:" <> T.intercalate "," nsParts]
@@ -1057,8 +1059,13 @@ formatAuditSummary rc events =
   where
     formatOne (AuditSeccomp sname nr comm) =
       "  seccomp(" <> comm <> "): " <> sname <> " (#" <> T.pack (show nr) <> ")"
-    formatOne (AuditNetConnect comm mAddr) =
-      "  net:none(" <> comm <> "): connect " <> fromMaybe "<addr>" mAddr
+    formatOne (AuditNetConnect comm mAddr) = case mAddr of
+      Just a | Just rest <- T.stripPrefix "bind:" a ->
+        "  net:none(" <> comm <> "): bind " <> rest
+      Just a | Just rest <- T.stripPrefix "sendto:" a ->
+        "  net:none(" <> comm <> "): sendto " <> rest
+      _ ->
+        "  net:none(" <> comm <> "): connect " <> fromMaybe "<addr>" mAddr
 
 -- | Reap any background/stopped jobs tracked in 'rsJobs' (never calling
 -- @waitpid(-1)@ so unrelated children of an embedder are never stolen).
@@ -2193,6 +2200,7 @@ isPrefixOnlyStmt (Located _ s) = case s of
   StmtMountSymlink {} -> True
   StmtPivotRoot _     -> True
   StmtMountRemountRo _ -> True
+  StmtMountProc _      -> True
   StmtPdeathsig _     -> True
   StmtSubreaper       -> True
   StmtCgroupEnter _   -> True
@@ -2229,6 +2237,7 @@ firstPrefixOnlyName (Located _ s : rest) = case s of
   StmtMountSymlink {} -> "ns.symlink"
   StmtPivotRoot _     -> "ns.pivot_root"
   StmtMountRemountRo _ -> "ns.remount_ro"
+  StmtMountProc _      -> "ns.proc"
   StmtPdeathsig _     -> "proc.pdeathsig"
   StmtSubreaper       -> "proc.subreaper"
   StmtCgroupEnter _   -> "proc.cgroup"
@@ -2456,6 +2465,7 @@ varsInOpens = fst . foldl step (Set.empty, Set.empty)
             OMountSymlink t l  -> (Set.union (varsInVal t) (varsInVal l), Set.empty)
             OPivotRoot nr      -> (varsInVal nr, Set.empty)
             OMountRemountRo t  -> (varsInVal t, Set.empty)
+            OMountProc t       -> (varsInVal t, Set.empty)
             OPdeathsig _       -> (Set.empty, Set.empty)
             OSubreaper         -> (Set.empty, Set.empty)
             OCgroupEnter d     -> (varsInVal d, Set.empty)

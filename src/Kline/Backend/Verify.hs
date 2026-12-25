@@ -51,6 +51,7 @@ data CapMount
   | CapBindRw !Text !Text
   | CapPivotRoot !Text
   | CapRemountRo !Text
+  | CapMountProc !Text
   deriving (Eq, Ord, Show)
 
 -- | Structured static capability & totality summary extracted from a closed
@@ -317,6 +318,9 @@ instance KlineOpen Verify where
 
   kMountRemountRo (VerifyVal tgt) =
     runSecStep (checkStepMountOp "ns.remount_ro") (\s -> s { vsMounts = CapRemountRo tgt : vsMounts s })
+
+  kMountProc (VerifyVal tgt) =
+    runSecStep checkStepMountProc (\s -> s { vsMounts = CapMountProc tgt : vsMounts s })
 
   kPdeathsig _ k   = k
   kSubreaper k     = k

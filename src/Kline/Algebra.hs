@@ -49,6 +49,7 @@ module Kline.Algebra
   , mountSymlink
   , pivotRoot
   , mountRemountRo
+  , mountProc
   , pdeathsig
   , subreaper
   , cgroupEnter
@@ -146,6 +147,7 @@ class KlineOpen r where
   kMountSymlink   :: Val r -> Val r -> r -> r             -- ^ target, linkpath
   kPivotRoot      :: Val r -> r -> r                      -- ^ newRoot
   kMountRemountRo :: Val r -> r -> r                      -- ^ target
+  kMountProc      :: Val r -> r -> r                      -- ^ target
   kPdeathsig      :: Sig -> r -> r
   kSubreaper   :: r -> r
   kCgroupEnter :: Val r -> r -> r
@@ -313,6 +315,9 @@ pivotRoot newRoot = liftOpen (kPivotRoot newRoot)
 
 mountRemountRo :: KlineOpen r => Val r -> Kline p r ()
 mountRemountRo target = liftOpen (kMountRemountRo target)
+
+mountProc :: KlineOpen r => Val r -> Kline p r ()
+mountProc target = liftOpen (kMountProc target)
 
 pdeathsig :: KlineOpen r => Sig -> Kline p r ()
 pdeathsig sig = liftOpen (kPdeathsig sig)

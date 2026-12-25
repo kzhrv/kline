@@ -42,6 +42,7 @@ data SimMount
   | SimSymlink !Text !Text    -- ^ target, linkpath
   | SimPivotRoot !Text        -- ^ newRoot
   | SimRemountRo !Text        -- ^ target
+  | SimProc !Text             -- ^ target private procfs
   deriving (Eq, Show)
 
 data MockOS = MockOS
@@ -271,6 +272,10 @@ simPathReadOnly path mounts =
         in rerooted
       SimRemountRo tgt ->
         Map.insert tgt True tbl
+      SimProc tgt ->
+        let pfx = ensureSlash tgt
+            cleared = Map.filterWithKey (\k _ -> k /= tgt && not (T.isPrefixOf pfx k)) tbl
+        in Map.insert tgt False cleared
 
 instance KlineOpen Sim where
   newtype Val Sim     = SimVal { unSimVal :: Text }
@@ -434,7 +439,11 @@ instance KlineOpen Sim where
     case checkStepUnshare nss sec of
       Left _ -> pure 111
       Right sec' -> do
-        modify' (\s -> s { simNamespaces = simNamespaces s ++ nss, simSecState = sec' })
+        modify' $ \s -> s
+          { simNamespaces = simNamespaces s ++ nss
+          , simSecState   = sec'
+          , simPid        = if NsPid `elem` nss then 1 else simPid s
+          }
         k
 
   kHostname (SimVal h) (Sim k) = Sim $ do
@@ -513,6 +522,18 @@ instance KlineOpen Sim where
       Left _ -> pure 111
       Right _ -> do
         modify' (\s -> s { simMounts = simMounts s ++ [SimRemountRo target] })
+        k
+
+  kMountProc (SimVal target) (Sim k) = Sim $ do
+    sec <- gets simSecState
+    case checkStepMountProc sec of
+      Left _ -> pure 111
+      Right _ -> do
+        let pfx = ensureSlash target
+        modify' $ \s -> s
+          { simMounts = simMounts s ++ [SimProc target]
+          , simFiles  = Map.filterWithKey (\p _ -> p /= target && not (T.isPrefixOf pfx p)) (simFiles s)
+          }
         k
 
   kPdeathsig sig (Sim k) = Sim $ do

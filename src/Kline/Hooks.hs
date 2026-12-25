@@ -190,6 +190,7 @@ expandStmt stack curFile (Located sp stmt) = case stmt of
   StmtMountSymlink _ _  -> leaf
   StmtPivotRoot _       -> leaf
   StmtMountRemountRo _  -> leaf
+  StmtMountProc _       -> leaf
   StmtPdeathsig _       -> leaf
   StmtSubreaper       -> leaf
   StmtCgroupEnter _   -> leaf

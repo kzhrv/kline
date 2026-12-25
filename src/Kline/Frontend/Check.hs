@@ -188,6 +188,7 @@ data CheckedOpen
   | OMountSymlink !CheckedVal !CheckedVal
   | OPivotRoot !CheckedVal
   | OMountRemountRo !CheckedVal
+  | OMountProc !CheckedVal
   | OPdeathsig !Sig
   | OSubreaper
   | OCgroupEnter !CheckedVal
@@ -620,6 +621,11 @@ checkOneOpen sp env = \case
     sec' <- liftTypestate sp (checkStepMountOp "ns.remount_ro" (ceSec env))
     ct   <- checkVal env tgt
     Right ([OMountRemountRo ct], env { ceSec = sec' })
+
+  StmtMountProc tgt -> do
+    sec' <- liftTypestate sp (checkStepMountProc (ceSec env))
+    ct   <- checkVal env tgt
+    Right ([OMountProc ct], env { ceSec = sec' })
 
   StmtMeta _    -> Left (Diag sp "'meta' blocks must appear at the top level of a script")
   StmtEntry _ _ -> Left (Diag sp "'entry' blocks must appear at the top level of a script")

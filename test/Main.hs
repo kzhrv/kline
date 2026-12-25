@@ -28,12 +28,14 @@ import Kline.Backend.Posix
   , resumePosixJobFg
   , runPosix
   , runPosixAudited
+  , runPosixForeground
   , spawnPosixJob
   , waitPosixJob
   )
 import Kline.Backend.Sim (MockOS (..), SimMount (..), defaultMockOS, runSim)
 import Kline.Backend.Verify
   ( CapDelta (..)
+  , CapMount (..)
   , VerifySummary (..)
   , diffVerifySummaries
   , hasCapWidening
@@ -83,6 +85,7 @@ import Kline.Repl.Complete
   , LiveHint (..)
   , completePure
   , computeLiveHint
+  , klineNamespaceCombinators
   , longestCommonPrefix
   )
 import Kline.Repl.LineEdit
@@ -2687,6 +2690,243 @@ testConstraintHardening = do
   pure (rFdTests ++ [rVerifyBad, rVerifySummaryAndDiff, rSimBounds, rCapSim, rCapPosix, rDeferSig, rCliBoundsHash, rLineEditPure, rPtyPaste])
 
 -- ---------------------------------------------------------------------------
+-- Batch A: Hardened SeccompHardened + seccomp_unotify dedup & bind/sendto +
+-- true PID-1 ns.unshare + private ns.proc
+
+testBatchAKernelHardening :: IO [TestResult]
+testBatchAKernelHardening = do
+  p <- getProcessID
+  let tmp      = "/tmp/kline-batch-a-" <> show p
+      klineBin :: String
+      klineBin = "dist-newstyle/build/x86_64-linux/ghc-9.10.3/kline-0.1.0.0/x/kline/build/kline/kline"
+  createDirectoryIfMissing True tmp
+
+  -- 1. Static typestate for ns.proc + post-seccomp ns.unshare + Plan/Sim/Verify parity
+  let checkFail label src needle =
+        case parseScript "<ba-bad>" src >>= checkScript of
+          Left d | needle `T.isInfixOf` formatDiag d -> Pass label
+          Left d  -> Fail label ("wrong diag: " <> T.unpack (formatDiag d))
+          Right _ -> Fail label "expected typestate rejection, got Right"
+
+      rStaticTests =
+        [ checkFail "Batch A typestate: rejects ns.unshare after sec.seccomp profile=hardened"
+            "sec.no_new_privs\nsec.seccomp profile=hardened\nns.unshare user mount\nexit 0\n"
+            "cannot appear after 'sec.seccomp profile=hardened'"
+        , checkFail "Batch A typestate: rejects ns.proc without pid namespace"
+            "ns.unshare user mount\nns.proc /mnt/proc\nexit 0\n"
+            "requires 'ns.unshare ... pid mount'"
+        , checkFail "Batch A typestate: rejects ns.proc without mount namespace"
+            "ns.unshare user pid\nns.proc /mnt/proc\nexit 0\n"
+            "requires 'ns.unshare ... pid mount'"
+        , checkFail "Batch A typestate: rejects ns.proc after sec.cap_drop all"
+            "ns.unshare user pid mount\nsec.cap_drop all\nns.proc /mnt/proc\nexit 0\n"
+            "cannot appear after 'sec.cap_drop'"
+        , checkFail "Batch A typestate: rejects ns.proc after sec.seccomp profile=hardened"
+            "ns.unshare user pid mount\nsec.no_new_privs\nsec.seccomp profile=hardened\nns.proc /mnt/proc\nexit 0\n"
+            "cannot appear after 'sec.seccomp profile=hardened'"
+        ]
+
+  let validPidProcSrc = T.unlines
+        [ "ns.unshare user pid mount map_root=false"
+        , "ns.tmpfs /mnt"
+        , "ns.proc /mnt/proc"
+        , "ns.pivot_root /mnt"
+        , "sec.cap_drop all"
+        , "sec.no_new_privs"
+        , "sec.seccomp profile=hardened"
+        , "let { MYPID = proc.pid }"
+        , "echo $MYPID"
+        ]
+      noPidSrc = T.unlines
+        [ "ns.unshare user mount map_root=false"
+        , "ns.tmpfs /mnt"
+        , "ns.bind_rw /proc /mnt/proc"
+        , "ns.pivot_root /mnt"
+        , "sec.cap_drop all"
+        , "sec.no_new_privs"
+        , "sec.seccomp profile=hardened"
+        , "echo ok"
+        ]
+  rPlanSimVerify <- case (parseScript "<vp>" validPidProcSrc >>= checkScript, parseScript "<np>" noPidSrc >>= checkScript) of
+    (Right cPid, Right cNoPid) ->
+      let planTxt = renderPlan (lowerScript cPid)
+          rtOk    = either (const False) (const True) (parseScript "<rt>" planTxt >>= checkScript)
+          (rcSim, osSim) = runSim defaultMockOS (lowerScript cPid)
+          eSumPid   = verifyReport (lowerScript cPid)
+          eSumNoPid = verifyReport (lowerScript cNoPid)
+          (vOk, diffWide) = case (eSumPid, eSumNoPid) of
+            (Right sPid, Right sNo) ->
+              let ds = diffVerifySummaries sPid sNo
+              in ( Set.member NsPid (vsNamespaces sPid)
+                   && CapMountProc "/mnt/proc" `elem` vsMounts sPid
+                   && secHasPidNs (vsPeakSec sPid)
+                   && secUnshareBlocked (vsPeakSec sPid)
+                 , hasCapWidening ds
+                   && any (\d -> "- ns:pid" `T.isInfixOf` cdDesc d) ds
+                   && any (\d -> "+ bind_rw:/proc" `T.isInfixOf` cdDesc d) ds
+                 )
+            _ -> (False, False)
+      in assertEq "Batch A Plan/Sim/Verify: ns.proc round-trips, Sim sets PID 1, Verify flags removing NsPid as widening"
+           (True, True, 0, "1\n", True, True, True)
+           ( "ns.proc /mnt/proc" `T.isInfixOf` planTxt
+           , rtOk
+           , rcSim
+           , simStdout osSim
+           , SimProc "/mnt/proc" `elem` simMounts osSim
+           , vOk
+           , diffWide
+           )
+    other -> pure (Fail "Batch A Plan/Sim/Verify" (show other))
+
+  -- 2. Live Linux SeccompHardened expanded syscalls (direct BPF + audited seccomp_unotify)
+  let hardenedProbePy = T.pack $ unlines
+        [ "import ctypes, errno, os, sys"
+        , "libc = ctypes.CDLL(None, use_errno=True)"
+        , "def call_nr(nr, *args):"
+        , "  ctypes.set_errno(0)"
+        , "  rc = libc.syscall(ctypes.c_long(nr), *[ctypes.c_long(a) for a in args])"
+        , "  return rc, ctypes.get_errno()"
+        , "# x86_64 Linux syscall numbers: keyctl=250, unshare=272, open_tree=428, pidfd_getfd=438"
+        , "checks = ["
+        , "  ('unshare',     call_nr(272, 0x10000000)),"
+        , "  ('open_tree',   call_nr(428, -100, 0, 0)),"
+        , "  ('pidfd_getfd', call_nr(438, -1, 0, 0)),"
+        , "  ('keyctl',      call_nr(250, 0, 0, 0, 0, 0)),"
+        , "]"
+        , "bad = [(n, rc, e) for (n, (rc, e)) in checks if not (rc == -1 and e == errno.EPERM)]"
+        , "if bad:"
+        , "  sys.stderr.write(f'unexpected: {bad}\\n')"
+        , "  sys.exit(42)"
+        , "sys.exit(0)"
+        ]
+      hardenedProg :: KlineTerm r => Closed r
+      hardenedProg = closed $ do
+        noNewPrivs
+        seccomp (SeccompByProfile SeccompHardened)
+        exec (lit "/usr/bin/python3") [arg (lit "-c"), arg (lit hardenedProbePy)]
+  rcDirect <- runPosixForeground False [] hardenedProg
+  (rcAud, audEvs) <- runPosixAudited [] hardenedProg
+  let hasSc name = any (\case AuditSeccomp s _ _ -> s == name; _ -> False) audEvs
+  rHardenedLive <- assertEq "live Linux SeccompHardened blocks & audits unshare, open_tree, pidfd_getfd, and keyctl with EPERM"
+    (0, 0, True, True, True, True)
+    (rcDirect, rcAud, hasSc "unshare", hasSc "open_tree", hasSc "pidfd_getfd", hasSc "keyctl")
+
+  -- 3. Live Linux seccomp_unotify dedup (200x connect flood cannot starve later io_uring_setup) + bind/sendto tracing
+  let floodProbePy = T.pack $ unlines
+        [ "import ctypes, errno, socket, sys"
+        , "libc = ctypes.CDLL(None, use_errno=True)"
+        , "# Flood 200x connect(1.1.1.1:443) — without C-side dedup this would exhaust the 128-event log cap"
+        , "for _ in range(200):"
+        , "  s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)"
+        , "  try: s.connect(('1.1.1.1', 443))"
+        , "  except OSError: pass"
+        , "  finally: s.close()"
+        , "# Offline bind() + unconnected UDP sendto()"
+        , "sb = socket.socket(socket.AF_INET, socket.SOCK_STREAM)"
+        , "try: sb.bind(('127.0.0.1', 0))"
+        , "except OSError: pass"
+        , "finally: sb.close()"
+        , "su = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)"
+        , "try: su.sendto(b'x', ('1.1.1.1', 53))"
+        , "except OSError: pass"
+        , "finally: su.close()"
+        , "# After 200 connects + bind + sendto, invoke io_uring_setup (x86_64 nr=425)"
+        , "ctypes.set_errno(0)"
+        , "rc = libc.syscall(ctypes.c_long(425), ctypes.c_long(1), ctypes.c_long(0))"
+        , "sys.exit(0 if (rc == -1 and ctypes.get_errno() == errno.EPERM) else 43)"
+        ]
+      floodProg :: KlineTerm r => Closed r
+      floodProg = closed $ do
+        unshare [NsUser, NsNet] False
+        noNewPrivs
+        seccomp (SeccompByProfile SeccompHardened)
+        exec (lit "/usr/bin/python3") [arg (lit "-c"), arg (lit floodProbePy)]
+  (rcFlood, floodEvs) <- runPosixAudited [] floodProg
+  let hasNet needle = any (\case AuditNetConnect _ (Just a) -> needle `T.isInfixOf` a; _ -> False) floodEvs
+      hasIoUring    = any (\case AuditSeccomp "io_uring_setup" _ _ -> True; _ -> False) floodEvs
+  rAuditDedupNet <- assertEq "live Linux seccomp_unotify deduplicates 200x connect flood (preserving io_uring_setup) and traces bind + sendto"
+    (0, True, True, True, True)
+    (rcFlood, hasNet "1.1.1.1:443", hasNet "bind:127.0.0.1:0", hasNet "sendto:1.1.1.1:53", hasIoUring)
+
+  -- 4. Live Linux true PID-1 namespace + private ns.proc + pivot_root + audited seccomp across PID boundary
+  let pidProbeOut = tmp </> "pid-probe.txt"
+      pidProbePy  = T.pack $ unlines
+        [ "import ctypes, errno, os, sys"
+        , "pid = os.getpid()"
+        , "procs = sorted(d for d in os.listdir('/proc') if d.isdigit())"
+        , "libc = ctypes.CDLL(None, use_errno=True)"
+        , "ctypes.set_errno(0)"
+        , "rc = libc.syscall(ctypes.c_long(250), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0))"
+        , "kerr = ctypes.get_errno()"
+        , "with open(" <> show pidProbeOut <> ", 'w') as f:"
+        , "  f.write(f'pid={pid};procs={\",\".join(procs)};keyctl={rc}:{kerr}')"
+        , "sys.exit(0 if (pid == 1 and procs == ['1'] and rc == -1 and kerr == errno.EPERM) else 44)"
+        ]
+      pidRootfsProg :: KlineTerm r => Closed r
+      pidRootfsProg = closed $ do
+        unshare [NsUser, NsPid, NsMount, NsUts] False
+        mountTmpfs (lit "/mnt") (Just (32 * 1024 * 1024))
+        mountBindRo (lit "/usr") (lit "/mnt/usr")
+        mountSymlink (lit "usr/bin") (lit "/mnt/bin")
+        mountSymlink (lit "usr/lib") (lit "/mnt/lib")
+        mountSymlink (lit "usr/lib") (lit "/mnt/lib64")
+        mountProc (lit "/mnt/proc")
+        mountTmpfs (lit "/mnt/tmp") Nothing
+        mountBindRw (lit (T.pack tmp)) (lit (T.pack ("/mnt" <> tmp)))
+        pivotRoot (lit "/mnt")
+        mountRemountRo (lit "/")
+        capDrop []
+        noNewPrivs
+        seccomp (SeccompByProfile SeccompHardened)
+        exec (lit "/usr/bin/python3") [arg (lit "-c"), arg (lit pidProbePy)]
+  (rcPid1, evsPid1) <- runPosixAudited [] pidRootfsProg
+  probeTxt <- if rcPid1 == 0 then T.pack <$> readFile pidProbeOut else pure ""
+  let pid1KeyctlAud = any (\case AuditSeccomp "keyctl" _ _ -> True; _ -> False) evsPid1
+  rPid1Proc <- assertEq "live Linux ns.unshare pid + ns.proc + pivot_root runs as PID 1 with isolated /proc and audited seccomp"
+    (0, "pid=1;procs=1;keyctl=-1:1", True)
+    (rcPid1, probeTxt, pid1KeyctlAud)
+
+  -- 5. Live Linux atomic PID-namespace orphan destruction: detached `sleep 60 &` holding a pipe FD is killed immediately when PID 1 exits!
+  let orphanDriver = unlines
+        [ "import os, select, subprocess, time"
+        , "r_fd, w_fd = os.pipe()"
+        , "os.set_inheritable(w_fd, True)"
+        , "script = 'ns.unshare user pid mount\\nexec /bin/sh -c \"/bin/sleep 60 </dev/null >/dev/null 2>&1 & exit 0\"\\n'"
+        , "t0 = time.monotonic()"
+        , "p = subprocess.Popen([" <> show klineBin <> ", '-c', script], pass_fds=(w_fd,))"
+        , "os.close(w_fd)"
+        , "rc = p.wait(timeout=5)"
+        , "ready, _, _ = select.select([r_fd], [], [], 2.0)"
+        , "data = os.read(r_fd, 16) if ready else b'TIMEOUT'"
+        , "elapsed = time.monotonic() - t0"
+        , "os.close(r_fd)"
+        , "assert rc == 0, f'rc={rc}'"
+        , "assert data == b'', f'orphan still held pipe open: {data!r}'"
+        , "assert elapsed < 3.0, f'took too long: {elapsed:.2f}s'"
+        , "print('ORPHAN_KILLED_OK')"
+        ]
+  (ecOrph, outOrph, errOrph) <- readProcessWithExitCode "/usr/bin/python3" ["-c", orphanDriver] ""
+  rPidOrphan <- assertTrue "live Linux PID-1 namespace exit atomically SIGKILLs detached background sleep 60 orphan"
+    (ecOrph == ExitSuccess && "ORPHAN_KILLED_OK" `T.isInfixOf` T.pack outOrph)
+    ("ec=" <> show ecOrph <> " out=" <> outOrph <> " err=" <> errOrph)
+
+  -- 6. REPL completion, prompt badge, and live typestate hint for ns.proc + pid namespace
+  let stPid0 = initReplState False defaultReplConfig
+  ReplContinue stPid1 <- replEvalLine stPid0 "scope push iso { ns.unshare user pid mount; ns.proc /mnt/proc }"
+  let pidTags = summarizeScopeTags (rsScopes stPid1)
+      pidHint = computeLiveHint initialEnv "" "scope push { ns.unshare user pid mount }"
+  cleanupReplState stPid1
+  rReplPid <- assertEq "REPL includes ns.proc completion, ns:mnt,pid prompt badge, and +ns:pid live hint"
+    (True, True, True)
+    ( "ns.proc" `elem` klineNamespaceCombinators
+    , "ns:mnt,pid" `elem` pidTags
+    , case pidHint of HintOk txt -> "+ns:pid" `T.isInfixOf` txt; _ -> False
+    )
+
+  removeDirectoryRecursive tmp
+  pure (rStaticTests ++ [rPlanSimVerify, rHardenedLive, rAuditDedupNet, rPid1Proc, rPidOrphan, rReplPid])
+
+-- ---------------------------------------------------------------------------
 -- Main
 
 main :: IO ()
@@ -2713,6 +2953,7 @@ main = do
     , testPhase2Repl
     , testStepDebugger
     , testConstraintHardening
+    , testBatchAKernelHardening
     ]
   let failures = [ (n, m) | Fail n m <- results ]
       passed   = length [ () | Pass _ <- results ]
