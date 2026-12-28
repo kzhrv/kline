@@ -44,6 +44,7 @@ import Control.Exception (IOException, bracket_, try)
 import Control.Monad (forM_, unless, when)
 import Data.ByteString qualified as BS
 import Data.Char (GeneralCategory (..), generalCategory, isPrint, isSpace, ord)
+import Data.Foldable qualified as F
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -810,7 +811,7 @@ readLineRaw hooks hist prompt =
 
     printCompletionGrid :: Int -> [Text] -> IO ()
     printCompletionGrid cols items = do
-      let maxW = min 40 (foldl' (\acc x -> max acc (displayWidth x)) 1 items + 2)
+      let maxW = min 40 (F.foldl' (\acc x -> max acc (displayWidth x)) 1 items + 2)
           perRow = max 1 (cols `div` maxW)
           shown = take 60 items
           rows = chunk perRow shown
